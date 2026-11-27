@@ -10,334 +10,104 @@ trap 'rm -rf "$test_tmp"' EXIT
 stub_bin="$test_tmp/bin"
 eval_out="$test_tmp/hyprctl-eval"
 home_dir="$test_tmp/home"
+state_dir="$home_dir/.local/state/omarchy"
 monitor_lua="$home_dir/.config/hypr/monitors.lua"
-scale_log="$home_dir/.local/state/omarchy/monitor-scaling.log"
+settings_file="$state_dir/monitors/settings"
+scale_log="$state_dir/monitors/scaling"
 
 mkdir -p "$stub_bin" "$home_dir/.config/hypr"
 
 cat >"$stub_bin/hyprctl" <<'SH'
 #!/bin/bash
 
-if [[ $1 == "monitors" && $2 == "-j" ]]; then
-  # The stub is a fresh process per call, so post-eval state travels through
-  # the filesystem: the eval capture file doubles as the marker that the
-  # verify-read should serve the after-eval JSON.
-  if [[ -n ${OMARCHY_TEST_MONITORS_JSON_AFTER_EVAL:-} && -e ${OMARCHY_TEST_HYPRCTL_EVAL_OUT:-} ]]; then
-    printf '%s' "$OMARCHY_TEST_MONITORS_JSON_AFTER_EVAL"
-  elif [[ -n ${OMARCHY_TEST_MONITORS_JSON:-} ]]; then
-    printf '%s' "$OMARCHY_TEST_MONITORS_JSON"
-  else
-    internal=$(printf '{"name":"eDP-1","focused":true,"scale":%s,"width":%s,"height":%s,"refreshRate":120.0,"x":0,"y":0,"transform":0,"description":"%s","make":"%s","model":"%s","serial":"%s"}' \
-      "${OMARCHY_TEST_MONITOR_SCALE:-2}" \
-      "${OMARCHY_TEST_MONITOR_WIDTH:-2880}" \
-      "${OMARCHY_TEST_MONITOR_HEIGHT:-1800}" \
-      "${OMARCHY_TEST_MONITOR_DESCRIPTION:-BOE NE180WUM}" \
-      "${OMARCHY_TEST_MONITOR_MAKE:-BOE}" \
-      "${OMARCHY_TEST_MONITOR_MODEL:-NE180WUM}" \
-      "${OMARCHY_TEST_MONITOR_SERIAL:-0x00000001}")
-    if [[ ${OMARCHY_TEST_EXTERNAL_MONITOR:-0} == "1" ]]; then
-      printf '[%s,%s]' "$internal" \
-        '{"name":"HDMI-A-1","focused":false,"scale":1.6,"width":1920,"height":1080,"refreshRate":144.0,"x":-1200,"y":0,"transform":0,"description":"Samsung C27JG5x","make":"Samsung","model":"C27JG5x","serial":"H4ZM800123"}'
-    else
-      printf '[%s]' "$internal"
-    fi
+if [[ $1 == "monitors" && $2 == "-j" && -n $OMARCHY_TEST_MONITORS_JSON ]]; then
+  printf '%s' "$OMARCHY_TEST_MONITORS_JSON"
+elif [[ $1 == "monitors" && $2 == "-j" ]]; then
+  printf '[{"name":"eDP-1","focused":true,"x":0,"y":0,"scale":%s,"width":%s,"height":%s,"refreshRate":120.0,"availableModes":["2880x1800@120.00Hz","2880x1800@60.00Hz","1920x1200@60.00Hz"]}' \
+    "${OMARCHY_TEST_MONITOR_SCALE:-2}" "${OMARCHY_TEST_MONITOR_WIDTH:-2880}" "${OMARCHY_TEST_MONITOR_HEIGHT:-1800}"
+  if [[ -n $OMARCHY_TEST_OTHER_MONITOR_SCALE ]]; then
+    printf ',{"name":"DP-1","focused":false,"x":1440,"y":0,"scale":%s,"width":3840,"height":2160,"refreshRate":60.0,"availableModes":["3840x2160@60.00Hz","2560x1440@60.00Hz"]}' \
+      "$OMARCHY_TEST_OTHER_MONITOR_SCALE"
   fi
+  printf ']'
 elif [[ $1 == "eval" ]]; then
-  printf '%s\n' "$2" >"$OMARCHY_TEST_HYPRCTL_EVAL_OUT"
+  printf '%s\n' "$2" >>"$OMARCHY_TEST_HYPRCTL_EVAL_OUT"
 else
   exit 1
 fi
 SH
 chmod +x "$stub_bin/hyprctl"
 
-# The dispatch guard skips the CLI when sourced, so the geometry function can
-# be unit-called directly. Only recompute_monitor_position is exercised this
-# way: set_scale and the dispatch arms exit on error paths, which would kill
-# this test file.
-source "$ROOT/bin/omarchy-hyprland-monitor-scaling"
-
-write_monitor_config() {
-  cat >"$monitor_lua" <<'LUA'
-local omarchy_gdk_scale = 2
-local omarchy_monitor_scale = 2
-LUA
+# Each block starts with nothing saved and no evals; a change can eval more
+# than once (a resize, then the layout closing up around it). monitors.lua is
+# the user's, and only there to show it is never written.
+fresh() {
+  rm -f "$eval_out" "$settings_file" "$state_dir/monitors/workspaces"
+  printf '%s\n' 'hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 2 })' >"$monitor_lua"
 }
 
-# The shipped pairing: the generic catch-all handing omarchy_monitor_scale to
-# unlisted outputs, plus a named rule for the internal panel. Persistence must
-# rewrite the named rule in place and leave the catch-all and variable alone.
-write_named_rule_config() {
-  cat >"$monitor_lua" <<'LUA'
-local omarchy_gdk_scale = 2
-local omarchy_monitor_scale = 2
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = omarchy_monitor_scale })
-hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = 1.5 })
-LUA
+# A monitor's saved mode|position|scale, and its transform, by identity.
+setting() {
+  awk -F'\t' -v identity="$1" '$NF == identity { print $1 "|" $2 "|" $3 }' "$settings_file" 2>/dev/null
 }
 
-# A named rule that hands its scale to the shared variable: targeting pins the
-# rule to a literal while the variable itself is left alone.
-write_named_var_rule_config() {
-  cat >"$monitor_lua" <<'LUA'
-local omarchy_gdk_scale = 2
-local omarchy_monitor_scale = 1.5
-hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = omarchy_monitor_scale })
-LUA
-}
-
-# The nwg-displays shape: a rule spread over several lines. Only the scale
-# line may change; every other line stays byte-identical.
-write_multiline_rule_config() {
-  cat >"$monitor_lua" <<'LUA'
-hl.monitor({
-  output = "eDP-1",
-  mode = "preferred",
-  position = "auto",
-  scale = 1.5
-})
-LUA
-}
-
-# A transform-only rule names no scale at all, so one is inserted inside the
-# closing brace rather than appended as a new rule.
-write_scaleless_rule_config() {
-  cat >"$monitor_lua" <<'LUA'
-hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", transform = 1 })
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
-LUA
-}
-
-# A rule keyed by a desc: selector (with stray spaces, as Hyprland tolerates)
-# that prefix-matches the stubbed monitor description.
-write_desc_rule_config() {
-  cat >"$monitor_lua" <<'LUA'
-hl.monitor({ output = "desc:  Acme  ", mode = "preferred", position = "auto", scale = 1.5 })
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
-LUA
-}
-
-# A rule that only exists inside a line comment is not a rule.
-write_commented_rule_config() {
-  cat >"$monitor_lua" <<'LUA'
--- hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = 1.5 })
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
-LUA
-}
-
-# Nor is one fenced inside a multi-line --[[ ]] block comment.
-write_block_comment_rule_config() {
-  cat >"$monitor_lua" <<'LUA'
---[[
-hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = 1.5 })
-]]
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
-LUA
-}
-
-# Nor is one fenced inside a levelled --[==[ ]==] block comment, which Lua
-# treats exactly like --[[ ]] but only closes on the matching ]==].
-write_levelled_comment_rule_config() {
-  cat >"$monitor_lua" <<'LUA'
---[==[
-hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = 1.5 })
-]==]
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
-LUA
-}
-
-# Nor is one sitting inside a levelled [=[ ]=] long string.
-write_levelled_string_rule_config() {
-  cat >"$monitor_lua" <<'LUA'
-local s = [=[ hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = 9 }) ]=]
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
-LUA
-}
-
-# A scale key inside a nested table is not the scale of the rule: only the
-# top-level scale may be rewritten.
-write_nested_scale_rule_config() {
-  cat >"$monitor_lua" <<'LUA'
-hl.monitor({ output = "eDP-1", extra = { scale = 99, top = 24 }, scale = 1.5 })
-LUA
-}
-
-# An output selector inside a nested table does not make the rule belong to
-# that output either.
-write_nested_output_rule_config() {
-  cat >"$monitor_lua" <<'LUA'
-hl.monitor({ extra = { output = "eDP-1" }, output = "DP-2", scale = 1.5 })
-LUA
-}
-
-# A scale handed an expression is replaced whole: truncating at the comma
-# inside the call would splice invalid Lua into the file.
-write_expression_scale_rule_config() {
-  cat >"$monitor_lua" <<'LUA'
-hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = math.max(1, 1.5) })
-LUA
-}
-
-# The literal catch-all only: the scale belongs on an appended named rule, not
-# on the rule every unlisted output shares.
-write_literal_catch_all_config() {
-  cat >"$monitor_lua" <<'LUA'
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
-LUA
-}
-
-# A rule for a different monitor plus the catch-all, while the target is
-# unlisted: only the append may happen.
-write_other_monitor_config() {
-  cat >"$monitor_lua" <<'LUA'
-hl.monitor({ output = "HDMI-A-1", mode = "preferred", position = "-1200x0", scale = 1.6 })
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
-LUA
-}
-
-# The named target carrying its live position before the scale key: both
-# fields are rewritten and the earlier position splice must not shift the
-# scale span's offsets.
-write_named_position_rule_config() {
-  cat >"$monitor_lua" <<'LUA'
-hl.monitor({ output = "HDMI-A-1", mode = "preferred", position = "-1200x0", scale = 1.6 })
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
-LUA
-}
-
-# The reverse key order: the edit list must be safe in both directions.
-write_named_scale_first_rule_config() {
-  cat >"$monitor_lua" <<'LUA'
-hl.monitor({ output = "HDMI-A-1", mode = "preferred", scale = 1.6, position = "-1200x0" })
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
-LUA
-}
-
-# An auto position re-derives on every reload, so nothing there can go stale
-# and the value is never rewritten.
-write_named_auto_position_config() {
-  cat >"$monitor_lua" <<'LUA'
-hl.monitor({ output = "HDMI-A-1", mode = "preferred", position = "auto", scale = 1.6 })
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
-LUA
-}
-
-# A position that references a local is pinned to the recomputed literal
-# while the variable itself is left alone.
-write_named_var_position_config() {
-  cat >"$monitor_lua" <<'LUA'
-local omarchy_monitor_position = "-1200x0"
-hl.monitor({ output = "HDMI-A-1", mode = "preferred", position = omarchy_monitor_position, scale = 1.6 })
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
-LUA
-}
-
-# A literal position inside a multi-line rule: the position and scale lines
-# are rewritten, every other line stays byte-identical.
-write_multiline_position_rule_config() {
-  cat >"$monitor_lua" <<'LUA'
-hl.monitor({
-  output = "HDMI-A-1",
-  mode = "preferred",
-  position = "-1200x0",
-  scale = 1.6
-})
-LUA
+saved_transform() {
+  awk -F'\t' -v identity="$1" '$NF == identity && NF > 4 { print $4 }' "$settings_file" 2>/dev/null
 }
 
 run_scaling() {
   HOME="$home_dir" \
     XDG_STATE_HOME="$home_dir/.local/state" \
-    PATH="$stub_bin:$PATH" \
+    PATH="$stub_bin:$ROOT/bin:$PATH" \
     OMARCHY_TEST_HYPRCTL_EVAL_OUT="$eval_out" \
     OMARCHY_TEST_MONITOR_SCALE="${OMARCHY_TEST_MONITOR_SCALE:-2}" \
-    OMARCHY_TEST_MONITOR_DESCRIPTION="${OMARCHY_TEST_MONITOR_DESCRIPTION:-}" \
-    OMARCHY_TEST_MONITOR_MAKE="${OMARCHY_TEST_MONITOR_MAKE:-}" \
-    OMARCHY_TEST_MONITOR_MODEL="${OMARCHY_TEST_MONITOR_MODEL:-}" \
-    OMARCHY_TEST_MONITOR_SERIAL="${OMARCHY_TEST_MONITOR_SERIAL:-}" \
-    OMARCHY_TEST_EXTERNAL_MONITOR="${OMARCHY_TEST_EXTERNAL_MONITOR:-0}" \
-    OMARCHY_TEST_MONITORS_JSON="${OMARCHY_TEST_MONITORS_JSON:-}" \
-    OMARCHY_TEST_MONITORS_JSON_AFTER_EVAL="${OMARCHY_TEST_MONITORS_JSON_AFTER_EVAL:-}" \
     "$ROOT/bin/omarchy-hyprland-monitor-scaling" "$@"
 }
 
-write_monitor_config
+run_resolution() {
+  HOME="$home_dir" \
+    PATH="$stub_bin:$ROOT/bin:$PATH" \
+    OMARCHY_TEST_HYPRCTL_EVAL_OUT="$eval_out" \
+    "$ROOT/bin/omarchy-hyprland-monitor-resolution" "$@"
+}
+
+run_layout() {
+  HOME="$home_dir" \
+    PATH="$stub_bin:$ROOT/bin:$PATH" \
+    OMARCHY_TEST_HYPRCTL_EVAL_OUT="$eval_out" \
+    "$ROOT/bin/omarchy-hyprland-monitor-layout" "$@"
+}
+
+fresh
 OMARCHY_TEST_MONITOR_SCALE=2 run_scaling up
 grep -F 'scale = 3' "$eval_out" >/dev/null || fail "monitor scaling up reaches 3x"
-grep -F 'position = "0x0"' "$eval_out" >/dev/null || fail "monitor scaling up keeps the live position"
-! grep -F 'position = "auto"' "$eval_out" >/dev/null || fail "monitor scaling up never emits auto position"
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "2880x1800@120.0", position = "0x0", scale = 3 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling up persists 3x on an appended eDP-1 rule"
-grep -Fx 'local omarchy_monitor_scale = 2' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling up leaves the shared scale variable alone"
+[[ $(setting eDP-1) == "||3" ]] || fail "monitor scaling up saves 3x" "actual: $(setting eDP-1)"
 grep -F $'requested=up\tcurrent=2\tnew=3\tmonitor=eDP-1' "$scale_log" >/dev/null || fail "monitor scaling up writes audit log"
 pass "monitor scaling up reaches 3x"
 
-write_monitor_config
+fresh
 OMARCHY_TEST_MONITOR_SCALE=3 run_scaling down
 grep -F 'scale = 2' "$eval_out" >/dev/null || fail "monitor scaling down recovers 3x to 2x"
-grep -F 'position = "0x0"' "$eval_out" >/dev/null || fail "monitor scaling down keeps the live position"
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "2880x1800@120.0", position = "0x0", scale = 2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling down persists 2x from 3x"
-grep -Fx 'local omarchy_monitor_scale = 2' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling down leaves the shared scale variable alone"
+[[ $(setting eDP-1) == "||2" ]] || fail "monitor scaling down saves 2x from 3x"
 pass "monitor scaling down recovers 3x to 2x"
 
-write_monitor_config
+fresh
 OMARCHY_TEST_MONITOR_SCALE=3.0000000000000004 run_scaling down
 grep -F 'scale = 2' "$eval_out" >/dev/null || fail "monitor scaling down snaps floating point 3x to 2x"
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "2880x1800@120.0", position = "0x0", scale = 2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling down persists 2x from floating point 3x"
-grep -Fx 'local omarchy_monitor_scale = 2' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling down leaves the shared scale variable alone"
+[[ $(setting eDP-1) == "||2" ]] || fail "monitor scaling down saves 2x from floating point 3x"
 pass "monitor scaling down snaps floating point 3x to 2x"
 
-write_monitor_config
+fresh
 OMARCHY_TEST_MONITOR_SCALE=2 run_scaling 3
 grep -F 'scale = 3' "$eval_out" >/dev/null || fail "monitor scaling explicit 3x remains available"
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "2880x1800@120.0", position = "0x0", scale = 3 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling explicit 3x persists"
-grep -Fx 'local omarchy_monitor_scale = 2' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling explicit 3x leaves the shared scale variable alone"
-grep -Fx 'local omarchy_gdk_scale = 3' "$monitor_lua" >/dev/null || fail "monitor scaling explicit 3x persists GDK scale"
+[[ $(setting eDP-1) == "||3" ]] || fail "monitor scaling explicit 3x saves"
 pass "monitor scaling explicit 3x remains available"
 
-# GTK only honors integer GDK_SCALE, so fractional monitor scales persist a
-# rounded GDK scale.
-write_monitor_config
+fresh
 OMARCHY_TEST_MONITOR_SCALE=2 run_scaling 1.6
 grep -F 'scale = 1.6' "$eval_out" >/dev/null || fail "monitor scaling explicit 1.6x remains available"
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "2880x1800@120.0", position = "0x0", scale = 1.6 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling explicit 1.6x persists"
-grep -Fx 'local omarchy_gdk_scale = 2' "$monitor_lua" >/dev/null || fail "monitor scaling 1.6x persists integer GDK scale 2"
-pass "monitor scaling 1.6x persists integer GDK scale 2"
-
-write_monitor_config
-OMARCHY_TEST_MONITOR_SCALE=2 run_scaling 1.25
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "2880x1800@120.0", position = "0x0", scale = 1.25 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling explicit 1.25x persists"
-grep -Fx 'local omarchy_gdk_scale = 1' "$monitor_lua" >/dev/null || fail "monitor scaling 1.25x persists integer GDK scale 1"
-pass "monitor scaling 1.25x persists integer GDK scale 1"
-
-# GDK_SCALE follows the densest monitor, not the scaled one: downscaling
-# HDMI-A-1 to 1.25 leaves eDP-1's 2 as the max, where the old target-derived
-# value would have written 1.
-write_monitor_config
-rm -f "$eval_out"
-OMARCHY_TEST_EXTERNAL_MONITOR=1 run_scaling 1.25 HDMI-A-1
-grep -Fx 'local omarchy_gdk_scale = 2' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling keeps GDK_SCALE at the densest monitor's scale"
-pass "monitor scaling derives GDK_SCALE from the densest monitor"
-
-# With every monitor at or below 1.25 the max rounds half up to 1. The HDMI
-# right edge (-80) sits 80px clear of eDP-1's left edge, so the recompute
-# leaves both positions untouched and quiet.
-write_monitor_config
-rm -f "$eval_out"
-OMARCHY_TEST_MONITORS_JSON='[{"name":"eDP-1","focused":true,"scale":1.25,"width":2880,"height":1800,"refreshRate":120.0,"x":0,"y":0,"transform":0},{"name":"HDMI-A-1","focused":false,"scale":1,"width":1920,"height":1080,"refreshRate":144.0,"x":-2000,"y":0,"transform":0}]' \
-  run_scaling 1.25 eDP-1
-grep -Fx 'local omarchy_gdk_scale = 1' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling rounds a sub-1.5 max GDK_SCALE to 1"
-pass "monitor scaling rounds the max monitor scale for GDK_SCALE"
+[[ $(setting eDP-1) == "||1.6" ]] || fail "monitor scaling explicit 1.6x saves"
+pass "monitor scaling explicit 1.6x remains available"
 
 scale=$(OMARCHY_TEST_MONITOR_SCALE=3 run_scaling)
 [[ $scale == "3" ]] || fail "monitor scaling reports explicit 3x scale" "actual: $scale"
@@ -348,635 +118,311 @@ scale=$(OMARCHY_TEST_MONITOR_SCALE=3.2 run_scaling)
 pass "monitor scaling reports the actual non-preset scale"
 
 # 1280x800 approximates the 3x preset as 3.2x.
-write_monitor_config
+fresh
 OMARCHY_TEST_MONITOR_SCALE=2 OMARCHY_TEST_MONITOR_WIDTH=1280 OMARCHY_TEST_MONITOR_HEIGHT=800 run_scaling 3
 grep -F 'scale = 3.2' "$eval_out" >/dev/null || fail "monitor scaling approximates explicit 3x as 3.2x"
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "1280x800@120.0", position = "0x0", scale = 3.2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling persists approximated 3.2x"
+[[ $(setting eDP-1) == "||3.2" ]] || fail "monitor scaling saves approximated 3.2x"
 pass "monitor scaling approximates explicit 3x as 3.2x"
 
-write_monitor_config
+fresh
 OMARCHY_TEST_MONITOR_SCALE=2 OMARCHY_TEST_MONITOR_WIDTH=1280 OMARCHY_TEST_MONITOR_HEIGHT=800 run_scaling up
 grep -F 'scale = 3.2' "$eval_out" >/dev/null || fail "monitor scaling up reaches approximated 3.2x"
 pass "monitor scaling up reaches approximated 3.2x"
 
-write_monitor_config
+fresh
 OMARCHY_TEST_MONITOR_SCALE=4 OMARCHY_TEST_MONITOR_WIDTH=1280 OMARCHY_TEST_MONITOR_HEIGHT=800 run_scaling down
 grep -F 'scale = 3.2' "$eval_out" >/dev/null || fail "monitor scaling down reaches approximated 3.2x"
 pass "monitor scaling down reaches approximated 3.2x"
 
-write_monitor_config
+fresh
 OMARCHY_TEST_MONITOR_SCALE=2 OMARCHY_TEST_MONITOR_WIDTH=6016 OMARCHY_TEST_MONITOR_HEIGHT=3384 run_scaling 1.25
 grep -F 'scale = 1.33333' "$eval_out" >/dev/null || fail "monitor scaling approximates explicit 1.25x"
 pass "monitor scaling approximates explicit 1.25x"
 
-write_monitor_config
+fresh
 OMARCHY_TEST_MONITOR_SCALE=2 OMARCHY_TEST_MONITOR_WIDTH=1280 OMARCHY_TEST_MONITOR_HEIGHT=800 run_scaling 3.2
 grep -F 'scale = 3.2' "$eval_out" >/dev/null || fail "monitor scaling accepts displayed approximate values"
 pass "monitor scaling accepts displayed approximate values"
 
 # On a mode where both 3x and 4x resolve to 4x, the duplicate is one step.
-write_monitor_config
+fresh
 OMARCHY_TEST_MONITOR_SCALE=4 OMARCHY_TEST_MONITOR_WIDTH=1280 OMARCHY_TEST_MONITOR_HEIGHT=804 run_scaling down
 grep -F 'scale = 2' "$eval_out" >/dev/null || fail "monitor scaling down skips duplicate 4x approximation"
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "1280x804@120.0", position = "0x0", scale = 2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling down persists 2x after skipping duplicate approximation"
-grep -Fx 'local omarchy_monitor_scale = 2' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling down leaves the shared scale variable alone"
+[[ $(setting eDP-1) == "||2" ]] || fail "monitor scaling down saves 2x after skipping duplicate approximation"
 pass "monitor scaling down skips duplicate approximation"
 
-# A monitor with its own hl.monitor() rule gets the scale rewritten in place:
-# no appended line, and neither the catch-all nor the variable is touched.
-write_named_rule_config
-run_scaling 2
-grep -F 'position = "0x0"' "$eval_out" >/dev/null || fail "monitor scaling a named rule keeps the live position"
-! grep -F 'position = "auto"' "$eval_out" >/dev/null || fail "monitor scaling a named rule never emits auto position"
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = 2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling rewrites the monitor's own rule in place"
-(( $(grep -c 'hl\.monitor' "$monitor_lua") == 2 )) ||
-  fail "monitor scaling rewrites in place rather than appending a second rule"
-grep -Fx 'hl.monitor({ output = "", mode = "preferred", position = "auto", scale = omarchy_monitor_scale })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling leaves the catch-all rule untouched"
-grep -Fx 'local omarchy_monitor_scale = 2' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling leaves the shared scale variable alone"
-pass "monitor scaling rewrites the monitor's own hl.monitor rule"
+# A second change updates the monitor's line rather than adding another, and
+# the user's monitors.lua is never written.
+fresh
+cp "$monitor_lua" "$test_tmp/expected.lua"
+OMARCHY_TEST_MONITOR_SCALE=2 run_scaling 1.6
+OMARCHY_TEST_MONITOR_SCALE=1.6 run_scaling 3
+(( $(wc -l <"$settings_file") == 1 )) || fail "monitor scaling keeps one line per monitor" "actual: $(<"$settings_file")"
+[[ $(setting eDP-1) == "||3" ]] || fail "monitor scaling updates the monitor's line"
+cmp -s "$monitor_lua" "$test_tmp/expected.lua" || fail "monitor scaling leaves monitors.lua alone"
+pass "monitor scaling saves one line per monitor, outside monitors.lua"
 
-# A named rule that references the shared variable gets the literal new scale;
-# the variable itself is not the persistence target anymore.
-write_named_var_rule_config
-run_scaling 2
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = 2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling pins a variable-referencing rule to the new scale"
-grep -Fx 'local omarchy_monitor_scale = 1.5' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling leaves the shared scale variable alone"
-(( $(grep -c 'hl\.monitor' "$monitor_lua") == 1 )) ||
-  fail "monitor scaling rewrites in place rather than appending a second rule"
-pass "monitor scaling pins a variable-referencing rule to the new scale"
+# Settings belong to the physical monitor, as monitor-workspaces names it, so
+# they follow it to whatever connector a dock gives it next.
+fresh
+mkdir -p "$state_dir/monitors"
+printf '0\teDP-1\tLG Display 0x0804\n' >"$state_dir/monitors/workspaces"
+OMARCHY_TEST_MONITOR_SCALE=2 run_scaling 3
+[[ $(setting "LG Display 0x0804") == "||3" ]] || fail "monitor scaling saves by the monitor's identity" "actual: $(<"$settings_file")"
+[[ -z $(setting eDP-1) ]] || fail "monitor scaling doesn't save by connector when the identity is known"
+pass "monitor scaling saves by the monitor's identity"
 
-# A multi-line rule is rewritten inside its block; every other line stays
-# byte-identical.
-write_multiline_rule_config
-run_scaling 2
-grep -Fx '  scale = 2' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling rewrites the scale line inside a multi-line rule"
-grep -Fx '  output = "eDP-1",' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling leaves the other lines of a multi-line rule alone"
-grep -Fx 'hl.monitor({' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling leaves the opening line of a multi-line rule alone"
-(( $(grep -c 'hl\.monitor' "$monitor_lua") == 1 )) ||
-  fail "monitor scaling rewrites a multi-line rule in place"
-pass "monitor scaling rewrites a multi-line rule in place"
+# A resolution without a rate takes the fastest one the monitor offers for it,
+# and saves the mode with the scale.
+fresh
+run_resolution 2880x1800
+grep -F 'mode = "2880x1800@120"' "$eval_out" >/dev/null || fail "monitor resolution picks the fastest rate"
+pass "monitor resolution picks the fastest rate"
 
-# A rule without a scale key gets one inserted inside the closing brace, not
-# appended as a separate line.
-write_scaleless_rule_config
-run_scaling 2
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", transform = 1, scale = 2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling inserts scale into a rule that has none"
-(( $(grep -c 'hl\.monitor' "$monitor_lua") == 2 )) ||
-  fail "monitor scaling inserts into the rule rather than appending a new line"
-pass "monitor scaling inserts scale into a rule that has none"
+fresh
+run_resolution 1920x1200
+[[ $(setting eDP-1) == "1920x1200@60||2" ]] || fail "monitor resolution saves the mode" "actual: $(setting eDP-1)"
+pass "monitor resolution saves the mode"
 
-# A desc:-keyed rule whose trimmed selector prefix-matches the monitor
-# description is rewritten in place, selector preserved.
-write_desc_rule_config
-OMARCHY_TEST_MONITOR_DESCRIPTION="Acme Display 3000" run_scaling 2
-grep -Fx 'hl.monitor({ output = "desc:  Acme  ", mode = "preferred", position = "auto", scale = 2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling rewrites a desc:-keyed rule in place"
-(( $(grep -c 'hl\.monitor' "$monitor_lua") == 2 )) ||
-  fail "monitor scaling rewrites a desc: rule rather than appending"
-pass "monitor scaling rewrites a desc:-keyed rule in place"
+# Changing the scale afterwards keeps the chosen resolution.
+OMARCHY_TEST_MONITOR_SCALE=2 run_scaling 1.6
+[[ $(setting eDP-1) == "1920x1200@60||1.6" ]] || fail "monitor scaling keeps a saved resolution" "actual: $(setting eDP-1)"
+pass "monitor scaling keeps a saved resolution"
 
-# A rule that only exists inside a line comment is not a rule: it is left
-# alone and the monitor gets an appended named line instead.
-write_commented_rule_config
-run_scaling 2
-grep -Fx -- '-- hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = 1.5 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling leaves a commented-out rule alone"
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "2880x1800@120.0", position = "0x0", scale = 2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling appends a named rule when only a comment names the output"
-pass "monitor scaling ignores a commented-out rule and appends"
+fresh
+if run_resolution 1280x720 2>/dev/null; then fail "monitor resolution rejects a mode the monitor lacks"; fi
+[[ ! -e $eval_out ]] || fail "monitor resolution leaves an unsupported mode unapplied"
+pass "monitor resolution rejects a mode the monitor lacks"
 
-# Same for a rule fenced inside a multi-line --[[ ]] block comment.
-write_block_comment_rule_config
-run_scaling 2
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = 1.5 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling leaves a block-commented rule alone"
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "2880x1800@120.0", position = "0x0", scale = 2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling appends a named rule when only a block comment names the output"
-pass "monitor scaling ignores a block-commented rule and appends"
-
-# Same for a rule fenced inside a levelled --[==[ ]==] block comment: it is
-# dead text, left byte-identical, and a named rule is appended for the
-# monitor.
-write_levelled_comment_rule_config
-run_scaling 2
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = 1.5 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling leaves a levelled-comment rule alone"
-grep -Fx -- ']==]' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling keeps the levelled comment's closing bracket"
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "2880x1800@120.0", position = "0x0", scale = 2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling appends a named rule when only a levelled comment names the output"
-pass "monitor scaling ignores a levelled-comment rule and appends"
-
-# Same for a rule inside a levelled [=[ ]=] long string: string contents are
-# not keys, so the line is left alone and a named rule is appended.
-write_levelled_string_rule_config
-run_scaling 2
-grep -Fx 'local s = [=[ hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = 9 }) ]=]' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling leaves a levelled long string byte-identical"
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "2880x1800@120.0", position = "0x0", scale = 2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling appends a named rule when only a long string names the output"
-pass "monitor scaling ignores a levelled-string rule and appends"
-
-# A scale key inside a nested table is not the scale of the rule: the
-# top-level scale is rewritten and the nested one stays byte-identical.
-write_nested_scale_rule_config
-run_scaling 2
-grep -Fx 'hl.monitor({ output = "eDP-1", extra = { scale = 99, top = 24 }, scale = 2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling rewrites only the top-level scale of the rule"
-(( $(grep -c 'hl\.monitor' "$monitor_lua") == 1 )) ||
-  fail "monitor scaling rewrites a nested-scale rule in place"
-pass "monitor scaling rewrites only the top-level scale of the rule"
-
-# An output selector inside a nested table does not make the rule belong to
-# eDP-1: the DP-2 rule stays byte-identical and a named rule is appended.
-write_nested_output_rule_config
-run_scaling 2
-grep -Fx 'hl.monitor({ extra = { output = "eDP-1" }, output = "DP-2", scale = 1.5 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling does not take a nested output key as the selector of the rule"
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "2880x1800@120.0", position = "0x0", scale = 2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling appends a named rule when only a nested table names the output"
-pass "monitor scaling ignores a nested table output selector"
-
-# A scale handed an expression is replaced whole: the comma inside the call
-# must not truncate the value and leave invalid Lua behind.
-write_expression_scale_rule_config
-run_scaling 2
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = 2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling replaces an expression-valued scale whole"
-! grep -F '1.5)' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling does not leave the tail of an expression scale behind"
-pass "monitor scaling replaces an expression-valued scale whole"
-
-# A literal catch-all is never the persistence target either: the named
-# append wins over it and the catch-all stays byte-identical.
-write_literal_catch_all_config
-run_scaling 2
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "2880x1800@120.0", position = "0x0", scale = 2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling appends a named rule over a literal catch-all"
-grep -Fx 'hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling leaves the literal catch-all byte-identical"
-pass "monitor scaling appends a named rule over a literal catch-all"
-
-# An unlisted target with another monitor's rule present appends only; the
-# other rule stays byte-identical.
-write_other_monitor_config
-run_scaling 2
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "2880x1800@120.0", position = "0x0", scale = 2 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling appends a rule for the unlisted target"
-grep -Fx 'hl.monitor({ output = "HDMI-A-1", mode = "preferred", position = "-1200x0", scale = 1.6 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling leaves the other monitor's rule byte-identical"
-pass "monitor scaling appends a rule for the unlisted target"
-
-# Every write leaves a timestamped backup of the pre-run content.
-write_named_rule_config
-rm -f "$monitor_lua".bak.*
-cp -- "$monitor_lua" "$test_tmp/pre-run.lua"
-run_scaling 2
-backup=$(compgen -G "$monitor_lua.bak.*") ||
-  fail "monitor scaling writes a timestamped backup"
-(( $(compgen -G "$monitor_lua.bak.*" | wc -l) == 1 )) ||
-  fail "monitor scaling writes exactly one backup per run"
-cmp -s "$backup" "$test_tmp/pre-run.lua" ||
-  fail "monitor scaling backup preserves the pre-run content"
-pass "monitor scaling backs up monitors.lua before writing"
-
-# A symlinked monitors.lua stays a symlink and the write lands through it.
-write_named_rule_config
-real_lua="$home_dir/.config/hypr/monitors-real.lua"
-mv "$monitor_lua" "$real_lua"
-ln -s "$real_lua" "$monitor_lua"
-run_scaling 2
-[[ -L $monitor_lua ]] || fail "monitor scaling keeps a symlinked monitors.lua a symlink"
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = 2 })' "$real_lua" >/dev/null ||
-  fail "monitor scaling writes through the symlink to the real file"
-pass "monitor scaling writes through a symlinked monitors.lua"
-
-# A named target monitor gets the live apply and the persisted append keyed to
-# its own name, and the audit log records it. Its right edge touches eDP-1's
-# left edge, so the recomputed position keeps them adjacent at the new size
-# (1920/2.5 = 768 -> -768x0).
-write_monitor_config
-rm -f "$eval_out" "$scale_log"
-OMARCHY_TEST_EXTERNAL_MONITOR=1 run_scaling 2.5 HDMI-A-1
-grep -F 'output = "HDMI-A-1"' "$eval_out" >/dev/null || fail "targeted scaling evals the named monitor"
-grep -F 'position = "-768x0"' "$eval_out" >/dev/null || fail "targeted scaling keeps the adjacent edge touching"
-grep -Fx 'hl.monitor({ output = "HDMI-A-1", mode = "1920x1080@144.0", position = "-768x0", scale = 2.5 })' "$monitor_lua" >/dev/null ||
-  fail "targeted scaling persists an appended rule for the named monitor"
-! grep -F 'output = "eDP-1"' "$monitor_lua" >/dev/null ||
-  fail "targeted scaling does not write a rule for the focused monitor"
-grep -F 'monitor=HDMI-A-1' "$scale_log" >/dev/null || fail "targeted scaling audits the named monitor"
-pass "monitor scaling targets a named monitor"
-
-# Stepping a named monitor reads that monitor's scale (1.6 -> 2), not the
-# focused monitor's (2 -> 3), and the recomputed position tracks the new
-# logical width (1920/2 = 960 -> -960x0).
-write_monitor_config
+# Each screen takes only the modes it advertises itself, whichever is focused.
+fresh
+OMARCHY_TEST_OTHER_MONITOR_SCALE=1 run_resolution --monitor DP-1 2560x1440
+grep -F 'output = "DP-1", mode = "2560x1440@60"' "$eval_out" >/dev/null || fail "monitor resolution sets an unfocused monitor"
+[[ $(setting DP-1) == "2560x1440@60|1440x0|1" ]] || fail "monitor resolution saves an unfocused monitor's mode" "actual: $(setting DP-1)"
 rm -f "$eval_out"
-OMARCHY_TEST_EXTERNAL_MONITOR=1 run_scaling up HDMI-A-1
-grep -F 'output = "HDMI-A-1"' "$eval_out" >/dev/null || fail "targeted stepping evals the named monitor"
-grep -F 'scale = 2 ' "$eval_out" >/dev/null || fail "targeted stepping reads the target's scale, not the focused one"
-grep -F 'position = "-960x0"' "$eval_out" >/dev/null || fail "targeted stepping keeps the adjacent edge touching"
-! grep -F 'scale = 3 ' "$eval_out" >/dev/null || fail "targeted stepping does not step the focused monitor"
-pass "monitor scaling steps the named monitor's scale"
+if OMARCHY_TEST_OTHER_MONITOR_SCALE=1 run_resolution --monitor DP-1 2880x1800 2>/dev/null; then
+  fail "monitor resolution rejects another screen's mode"
+fi
+[[ ! -e $eval_out ]] || fail "monitor resolution leaves another screen's mode unapplied"
+pass "monitor resolution works per screen"
 
-# A named rule holding the live position gets both fields rewritten in place
-# with position before scale: the earlier position splice must not leave the
-# scale edit pointing at stale bytes.
-write_named_position_rule_config
+# --monitor scales that screen, whichever is focused.
+fresh
+OMARCHY_TEST_MONITOR_SCALE=2 OMARCHY_TEST_OTHER_MONITOR_SCALE=1 run_scaling --monitor DP-1 2
+grep -F 'output = "DP-1", mode = "3840x2160@60.0", position = "1440x0", scale = 2' "$eval_out" >/dev/null ||
+  fail "monitor scaling sets an unfocused monitor"
+[[ $(setting DP-1) == "|1440x0|2" ]] || fail "monitor scaling saves an unfocused monitor's scale" "actual: $(setting DP-1)"
+scale=$(OMARCHY_TEST_OTHER_MONITOR_SCALE=1.5 run_scaling --monitor DP-1)
+[[ $scale == "1.5" ]] || fail "monitor scaling reports an unfocused monitor's scale" "actual: $scale"
+pass "monitor scaling works per screen"
+
+# A layout moves every monitor in one eval and saves each position, keeping a
+# chosen resolution.
+fresh
+run_resolution 1920x1200
+OMARCHY_TEST_OTHER_MONITOR_SCALE=1 run_layout eDP-1=0x0 DP-1=960x-200
+grep -Fx 'hl.monitor({ output = "eDP-1", position = "0x0" }) hl.monitor({ output = "DP-1", position = "960x-200" }) ' "$eval_out" >/dev/null ||
+  fail "monitor layout moves every monitor in one eval" "actual: $(<"$eval_out")"
+[[ $(setting eDP-1) == "1920x1200@60|0x0|2" ]] || fail "monitor layout saves a position and keeps the mode" "actual: $(setting eDP-1)"
+[[ $(setting DP-1) == "|960x-200|1" ]] || fail "monitor layout saves a monitor's position" "actual: $(setting DP-1)"
 rm -f "$eval_out"
-OMARCHY_TEST_EXTERNAL_MONITOR=1 run_scaling 2.5 HDMI-A-1
-grep -Fx 'hl.monitor({ output = "HDMI-A-1", mode = "preferred", position = "-768x0", scale = 2.5 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling rewrites position and scale with position first"
-(( $(grep -c 'hl\.monitor' "$monitor_lua") == 2 )) ||
-  fail "monitor scaling rewrites position in place rather than appending"
-pass "monitor scaling rewrites position before scale in place"
+if OMARCHY_TEST_OTHER_MONITOR_SCALE=1 run_layout 'DP-1=0x0"' 2>/dev/null; then fail "monitor layout rejects a malformed position"; fi
+if run_layout HDMI-A-1=0x0 2>/dev/null; then fail "monitor layout rejects an unknown monitor"; fi
+[[ ! -e $eval_out ]] || fail "monitor layout applies nothing it rejects"
+pass "monitor layout moves and saves every monitor's position"
 
-# The reverse key order must land identically: edits apply highest-offset-
-# first regardless of which key precedes the other.
-write_named_scale_first_rule_config
+# A smaller mode beside another monitor keeps its corner and pulls the monitor
+# on its right in, so no gap opens: 2880x1800 at 2x spans 1440, 1920x1200 960.
+fresh
+OMARCHY_TEST_OTHER_MONITOR_SCALE=1 run_resolution 1920x1200
+grep -F 'output = "eDP-1", mode = "1920x1200@60", position = "0x0", scale = 2' "$eval_out" >/dev/null ||
+  fail "monitor resolution keeps its place beside another monitor" "actual: $(<"$eval_out")"
+grep -F 'hl.monitor({ output = "DP-1", position = "960x0" })' "$eval_out" >/dev/null ||
+  fail "monitor resolution moves its neighbour up to its new edge" "actual: $(<"$eval_out")"
+[[ $(setting DP-1) == "|960x0|1" ]] || fail "monitor resolution saves its neighbour's new position" "actual: $(setting DP-1)"
+pass "monitor resolution closes the layout up around a smaller mode"
+
+# The resize and the moves around it are one eval, ordered so no step overlaps
+# and Hyprland has nothing to warn about: a shrinking monitor resizes before its
+# neighbour closes in, and a growing one waits for its neighbour to move away.
+grep -F 'hl.monitor({ output = "eDP-1", mode = "1920x1200@60", position = "0x0", scale = 2 }) hl.monitor({ output = "DP-1", position = "960x0" })' "$eval_out" >/dev/null ||
+  fail "monitor resolution shrinks before its neighbour closes in" "actual: $(<"$eval_out")"
+fresh
+OMARCHY_TEST_MONITOR_SCALE=2 OMARCHY_TEST_OTHER_MONITOR_SCALE=1 run_scaling 1.6
+grep -F 'hl.monitor({ output = "DP-1", position = "1800x0" }) hl.monitor({ output = "eDP-1", mode = "2880x1800@120.0", position = "0x0", scale = 1.6 })' "$eval_out" >/dev/null ||
+  fail "monitor scaling grows only after its neighbour moves away" "actual: $(<"$eval_out")"
+pass "monitor resizes and moves apply in one step without overlapping"
+
+# In a row of three, the far screen moves out of the way before the middle one
+# moves into its spot, and on the way back the middle one closes in first.
+fresh
+row='[{"name":"DP-1","x":0,"y":0,"width":100,"height":100,"scale":1},{"name":"DP-2","x":100,"y":0,"width":100,"height":100,"scale":1},{"name":"DP-3","x":200,"y":0,"width":100,"height":100,"scale":1}]'
+OMARCHY_TEST_MONITORS_JSON="$row" run_layout --resized DP-1 100x100 1 200x100 1 200x100@60
+grep -F 'hl.monitor({ output = "DP-3", position = "300x0" }) hl.monitor({ output = "DP-2", position = "200x0" }) hl.monitor({ output = "DP-1", mode = "200x100@60"' "$eval_out" >/dev/null ||
+  fail "monitor layout moves the farthest neighbour away first" "actual: $(<"$eval_out")"
+fresh
+row='[{"name":"DP-1","x":0,"y":0,"width":200,"height":100,"scale":1},{"name":"DP-2","x":200,"y":0,"width":100,"height":100,"scale":1},{"name":"DP-3","x":300,"y":0,"width":100,"height":100,"scale":1}]'
+OMARCHY_TEST_MONITORS_JSON="$row" run_layout --resized DP-1 200x100 1 100x100 1 100x100@60
+grep -F 'position = "0x0", scale = 1 }) hl.monitor({ output = "DP-2", position = "100x0" }) hl.monitor({ output = "DP-3", position = "200x0" })' "$eval_out" >/dev/null ||
+  fail "monitor layout closes in the nearest neighbour first" "actual: $(<"$eval_out")"
+pass "monitor layout orders a row's moves so none overlaps"
+
+run_rotate() {
+  HOME="$home_dir" \
+    PATH="$stub_bin:$ROOT/bin:$PATH" \
+    OMARCHY_TEST_HYPRCTL_EVAL_OUT="$eval_out" \
+    "$ROOT/bin/omarchy-hyprland-monitor-rotate" "$@"
+}
+
+# A quarter turn stands the monitor on its side, and its neighbour closes in on
+# the narrower monitor in the same eval: 2880x1800 at 2x spans 1440 across,
+# turned it spans 900. The rotation is saved with the monitor's settings.
+fresh
+OMARCHY_TEST_OTHER_MONITOR_SCALE=1 run_rotate 90
+grep -F 'hl.monitor({ output = "eDP-1", mode = "2880x1800@120.0", position = "0x0", scale = 2, transform = 1 }) hl.monitor({ output = "DP-1", position = "900x0" })' "$eval_out" >/dev/null ||
+  fail "monitor rotate turns a monitor and closes up around it in one step" "actual: $(<"$eval_out")"
+[[ $(saved_transform eDP-1) == "1" ]] || fail "monitor rotate saves the rotation" "actual: $(<"$settings_file")"
+pass "monitor rotate turns a monitor beside another"
+
+fresh
+run_rotate 270
+grep -F 'output = "eDP-1", mode = "2880x1800@120.0", position = "auto", scale = 2, transform = 3' "$eval_out" >/dev/null ||
+  fail "monitor rotate turns a monitor on its own" "actual: $(<"$eval_out")"
 rm -f "$eval_out"
-OMARCHY_TEST_EXTERNAL_MONITOR=1 run_scaling 2.5 HDMI-A-1
-grep -Fx 'hl.monitor({ output = "HDMI-A-1", mode = "preferred", scale = 2.5, position = "-768x0" })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling rewrites position and scale with scale first"
-pass "monitor scaling rewrites scale before position in place"
+if run_rotate 45 2>/dev/null; then fail "monitor rotate refuses an angle that isn't a quarter turn"; fi
+[[ ! -e $eval_out ]] || fail "monitor rotate applies nothing it refuses"
+pass "monitor rotate turns a lone monitor and refuses other angles"
 
-# An auto position re-derives on every reload, so the moved monitor's rule
-# keeps "auto" verbatim while the scale still lands.
-write_named_auto_position_config
-rm -f "$eval_out"
-OMARCHY_TEST_EXTERNAL_MONITOR=1 run_scaling 2.5 HDMI-A-1
-grep -Fx 'hl.monitor({ output = "HDMI-A-1", mode = "preferred", position = "auto", scale = 2.5 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling leaves an auto position verbatim"
-pass "monitor scaling never rewrites an auto position"
+# A line saved before rotation was saved still reads, and keeps what it had
+# when a rotation is added to it.
+fresh
+mkdir -p "${settings_file%/*}"
+printf '%s\t%s\t%s\t%s\n' "1920x1200@60" "0x0" "2" "eDP-1" >"$settings_file"
+run_rotate 180
+[[ $(setting eDP-1) == "1920x1200@60|0x0|2" && $(saved_transform eDP-1) == "2" ]] ||
+  fail "monitor rotate keeps an older line's settings" "actual: $(<"$settings_file")"
+pass "monitor rotate adds a rotation to an older saved line"
 
-# A variable-referencing position is pinned to the recomputed literal while
-# the variable itself stays byte-identical.
-write_named_var_position_config
-rm -f "$eval_out"
-OMARCHY_TEST_EXTERNAL_MONITOR=1 run_scaling 2.5 HDMI-A-1
-grep -Fx 'hl.monitor({ output = "HDMI-A-1", mode = "preferred", position = "-768x0", scale = 2.5 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling pins a variable position to the recomputed literal"
-grep -Fx 'local omarchy_monitor_position = "-1200x0"' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling leaves the position variable alone"
-pass "monitor scaling rewrites a variable position to a literal"
+# Two screens stacked on the left of a tall one: shrinking the top-left one
+# would pull the tall one left and the lower one up onto each other, so the one
+# that can go back does, and nothing overlaps.
+fresh
+OMARCHY_TEST_MONITORS_JSON='[{"name":"DP-1","x":0,"y":0,"width":100,"height":100,"scale":1},{"name":"DP-2","x":100,"y":0,"width":100,"height":200,"scale":1},{"name":"DP-3","x":0,"y":100,"width":100,"height":100,"scale":1}]' \
+  run_layout --resized DP-1 100x100 1 100x100 2
+grep -F 'hl.monitor({ output = "DP-2", position = "100x0" }) hl.monitor({ output = "DP-3", position = "0x50" })' "$eval_out" >/dev/null ||
+  fail "monitor layout keeps neighbours from piling onto each other" "actual: $(<"$eval_out")"
+pass "monitor layout keeps neighbours from piling onto each other"
 
-# Inside a multi-line rule the position line is rewritten in place and every
-# other line stays byte-identical.
-write_multiline_position_rule_config
-rm -f "$eval_out"
-OMARCHY_TEST_EXTERNAL_MONITOR=1 run_scaling 2.5 HDMI-A-1
-grep -Fx '  position = "-768x0",' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling rewrites the position line inside a multi-line rule"
-grep -Fx '  scale = 2.5' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling rewrites the scale line inside a multi-line rule"
-grep -Fx '  output = "HDMI-A-1",' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling leaves the other lines of a multi-line rule alone"
-(( $(grep -c 'hl\.monitor' "$monitor_lua") == 1 )) ||
-  fail "monitor scaling rewrites a multi-line rule in place"
-pass "monitor scaling rewrites position inside a multi-line rule"
+# With a fourth screen beyond the tall one, neither overlapping screen can go
+# back until the far one, which overlaps nothing, frees the tall one's spot.
+fresh
+OMARCHY_TEST_MONITORS_JSON='[{"name":"DP-1","x":0,"y":0,"width":1000,"height":1000,"scale":1},{"name":"DP-2","x":1000,"y":0,"width":1000,"height":2000,"scale":1},{"name":"DP-3","x":0,"y":1000,"width":1000,"height":1000,"scale":1},{"name":"DP-4","x":2000,"y":0,"width":1000,"height":2000,"scale":1}]' \
+  run_layout --resized DP-1 1000x1000 1 1000x1000 2
+grep -F 'hl.monitor({ output = "DP-2", position = "1000x0" }) hl.monitor({ output = "DP-3", position = "0x500" }) hl.monitor({ output = "DP-4", position = "2000x0" })' "$eval_out" >/dev/null ||
+  fail "monitor layout untangles a pile-up a third screen blocks" "actual: $(<"$eval_out")"
+pass "monitor layout untangles a pile-up a third screen blocks"
 
-# When the recompute lands on the live position the position text is never
-# churned: scaling 1.6 -> 1.6 keeps -1200x0 byte-identical.
-write_named_position_rule_config
-rm -f "$eval_out"
-OMARCHY_TEST_EXTERNAL_MONITOR=1 run_scaling 1.6 HDMI-A-1
-grep -Fx 'hl.monitor({ output = "HDMI-A-1", mode = "preferred", position = "-1200x0", scale = 1.6 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling does not churn an unchanged position"
-pass "monitor scaling leaves an unchanged position byte-identical"
+# The saved settings are read back on every config load, so a value out of
+# place (here a flag it doesn't know, shifting a connector into the scale)
+# saves nothing.
+fresh
+if HOME="$home_dir" PATH="$stub_bin:$ROOT/bin:$PATH" "$ROOT/bin/omarchy-hyprland-monitor-persist" --other eDP-1 2 2>/dev/null; then
+  fail "monitor persist refuses a setting with a value out of place"
+fi
+[[ ! -e $settings_file ]] || fail "monitor persist saves nothing when it refuses"
+pass "monitor persist refuses a setting that would misconfigure the monitor"
 
-# A monitor arg absent from hyprctl fails before any eval or write.
-write_named_rule_config
-rm -f "$eval_out"
-cp -- "$monitor_lua" "$test_tmp/pre-run.lua"
-set +e
-run_scaling 2 DP-9 >/dev/null 2>&1
-status=$?
-set -e
-(( status != 0 )) || fail "monitor scaling rejects an unknown monitor name"
-[[ ! -e $eval_out ]] || fail "an unknown monitor is never eval'd"
-cmp -s "$monitor_lua" "$test_tmp/pre-run.lua" || fail "an unknown monitor leaves monitors.lua untouched"
-pass "monitor scaling rejects an unknown monitor"
+# An older monitors.lua gets the new template on top and keeps everything that
+# isn't one of Omarchy's own lines, exactly as written: rules, changed values,
+# block comments, conditionals.
+template="$ROOT/config/hypr/monitors.lua"
 
-# A monitor arg with Lua metacharacters fails the same way: no eval, no write.
-write_named_rule_config
-rm -f "$eval_out"
-cp -- "$monitor_lua" "$test_tmp/pre-run.lua"
-set +e
-run_scaling 2 'eDP-1" })os.execute("calc")--' >/dev/null 2>&1
-status=$?
-set -e
-(( status != 0 )) || fail "monitor scaling rejects a monitor arg with Lua metacharacters"
-[[ ! -e $eval_out ]] || fail "an unsafe monitor arg is never eval'd"
-cmp -s "$monitor_lua" "$test_tmp/pre-run.lua" || fail "an unsafe monitor arg leaves monitors.lua untouched"
-pass "monitor scaling refuses an unsafe monitor name"
+run_upgrade() {
+  HOME="$home_dir" PATH="$stub_bin:$ROOT/bin:$PATH" OMARCHY_PATH="$ROOT" "$ROOT/bin/omarchy-hyprland-monitor-config-upgrade"
+}
 
-# More than two arguments is a usage error.
-write_monitor_config
-rm -f "$eval_out"
-set +e
-run_scaling 2 eDP-1 extra 2>"$test_tmp/stderr"
-status=$?
-set -e
-(( status != 0 )) || fail "monitor scaling rejects more than two arguments"
-grep -F 'Usage:' "$test_tmp/stderr" >/dev/null || fail "monitor scaling prints usage for extra arguments"
-[[ ! -e $eval_out ]] || fail "extra arguments are never eval'd"
-pass "monitor scaling rejects extra arguments"
+kept_lines() {
+  sed -n '/^-- Kept from your earlier monitors.lua/,$p' "$monitor_lua" | tail -n +2
+}
 
-# The bare invocation keeps the monitor-state contract: exactly the focused
-# monitor's scale on stdout.
-scale=$(run_scaling)
-[[ $scale == "2" ]] || fail "bare scaling still reports the focused monitor's scale" "actual: $scale"
-pass "monitor scaling bare call reports the focused scale"
+backup_count() {
+  find "${monitor_lua%/*}" -name 'monitors.lua.bak.*' | wc -l
+}
 
-# --- recompute_monitor_position unit layer -------------------------------
-# The sourced function is pure: JSON in, "XxY kind dropped" out, status codes
-# only for unusable input.
+lua_loads() {
+  ! command -v luac >/dev/null || luac -p "$1"
+}
 
-# A left-adjacent monitor keeps its right edge pinned to the neighbor's left
-# edge as the logical width grows (1920/1.5 = 1280).
-monitors_json='[{"name":"eDP-1","x":0,"y":0,"width":2880,"height":1800,"scale":2},{"name":"HDMI-A-1","x":-1200,"y":0,"width":1920,"height":1080,"scale":1.6}]'
-set +e
-pos=$(recompute_monitor_position "$monitors_json" "HDMI-A-1" 1.5)
-status=$?
-set -e
-(( status == 0 )) || fail "recompute returns success for a left-adjacent grow"
-[[ $pos == "-1280x0 adjacency -" ]] || fail "recompute keeps the left-adjacent edge touching on grow" "actual: $pos"
-pass "recompute keeps left-adjacent monitor touching on grow"
+old_monitor_lua() {
+  rm -f "${monitor_lua%/*}"/monitors.lua.bak.*
+  cat >"$monitor_lua"
+}
 
-# Shrinking the logical width pulls the monitor in rather than stranding a
-# dead gap (1920/2 = 960).
-set +e
-pos=$(recompute_monitor_position "$monitors_json" "HDMI-A-1" 2)
-status=$?
-set -e
-(( status == 0 )) || fail "recompute returns success for a left-adjacent shrink"
-[[ $pos == "-960x0 adjacency -" ]] || fail "recompute keeps the left-adjacent edge touching on shrink" "actual: $pos"
-pass "recompute keeps left-adjacent monitor touching on shrink"
+old_monitor_lua <<'LUA'
+-- See https://wiki.hypr.land/Configuring/Basics/Monitors/
+-- List current monitors and supported resolutions with: hyprctl monitors all
 
-# A deliberate 50px gap (target right edge -50, neighbor left edge 0) survives
-# a shrink verbatim: the stored coordinate is preserved exactly.
-monitors_json='[{"name":"eDP-1","x":0,"y":0,"width":2880,"height":1800,"scale":2},{"name":"HDMI-A-1","x":-1250,"y":0,"width":1920,"height":1080,"scale":1.6}]'
-set +e
-pos=$(recompute_monitor_position "$monitors_json" "HDMI-A-1" 2)
-status=$?
-set -e
-(( status == 0 )) || fail "recompute returns success for a deliberate gap"
-[[ $pos == "-1250x0 unchanged -" ]] || fail "recompute preserves a deliberate gap verbatim" "actual: $pos"
-pass "recompute preserves a deliberate gap verbatim"
+-- Monitor scale is Hyprland's scale for the output. It sizes everything
+-- Wayland-native, accepts fractions (1.6, 1.75), and applies immediately.
+-- "auto" lets Hyprland pick per display.
+local omarchy_monitor_scale = "auto"
+hl.monitor({ output = "", mode = "preferred", position = "auto", scale = omarchy_monitor_scale })
+hl.monitor({ output = "DP-1", mode = "5120x2880@60", position = "0x0", scale = 2 })
 
-# A lone monitor has no adjacency to preserve: live position, unchanged.
-monitors_json='[{"name":"eDP-1","x":0,"y":0,"width":2880,"height":1800,"scale":2}]'
-set +e
-pos=$(recompute_monitor_position "$monitors_json" "eDP-1" 1.5)
-status=$?
-set -e
-(( status == 0 )) || fail "recompute returns success for a single monitor"
-[[ $pos == "0x0 unchanged -" ]] || fail "recompute leaves a single monitor at its live position" "actual: $pos"
-pass "recompute leaves a single monitor unchanged"
+-- Configure a specific monitor.
+-- hl.monitor({ output = "DP-2", mode = "2560x1440@144", position = "0x0", scale = 1 })
+--[[
+hl.monitor({ output = "HDMI-A-1", mode = "preferred", position = "auto", scale = 1 })
+]]
+if os.getenv("DOCKED") then
+  hl.monitor({ output = "DP-3", mode = "preferred", position = "auto", scale = 1.5 })
+end
 
-# A right-of monitor keeps its left edge pinned to the neighbor's right edge
-# and extends right as it grows.
-monitors_json='[{"name":"eDP-1","x":0,"y":0,"width":2880,"height":1800,"scale":2},{"name":"HDMI-A-1","x":1440,"y":0,"width":1920,"height":1080,"scale":1.6}]'
-set +e
-pos=$(recompute_monitor_position "$monitors_json" "HDMI-A-1" 2)
-status=$?
-set -e
-(( status == 0 )) || fail "recompute returns success for a right-of monitor"
-[[ $pos == "1440x0 adjacency -" ]] || fail "recompute pins the left edge of a right-of monitor" "actual: $pos"
-pass "recompute pins the left edge of a right-of monitor"
-
-# A monitor stacked above keeps its bottom edge pinned to the neighbor's top
-# edge (540-tall after 1080/2 -> y = 675 - 540 = 135).
-monitors_json='[{"name":"eDP-1","x":0,"y":675,"width":2880,"height":1800,"scale":2},{"name":"HDMI-A-1","x":0,"y":0,"width":1920,"height":1080,"scale":1.6}]'
-set +e
-pos=$(recompute_monitor_position "$monitors_json" "HDMI-A-1" 2)
-status=$?
-set -e
-(( status == 0 )) || fail "recompute returns success for an above monitor"
-[[ $pos == "0x135 adjacency -" ]] || fail "recompute keeps an above monitor touching" "actual: $pos"
-pass "recompute keeps an above-adjacent monitor touching"
-
-# A monitor stacked below keeps its top edge pinned to the neighbor's bottom
-# edge; only its height shrinks.
-monitors_json='[{"name":"eDP-1","x":0,"y":0,"width":2880,"height":1800,"scale":2},{"name":"HDMI-A-1","x":0,"y":900,"width":1920,"height":1080,"scale":1.6}]'
-set +e
-pos=$(recompute_monitor_position "$monitors_json" "HDMI-A-1" 2)
-status=$?
-set -e
-(( status == 0 )) || fail "recompute returns success for a below monitor"
-[[ $pos == "0x900 adjacency -" ]] || fail "recompute keeps a below monitor touching" "actual: $pos"
-pass "recompute keeps a below-adjacent monitor touching"
-
-# Near-touching edges within the 5px tolerance normalize to touching: a 5px
-# gap and a 5px overlap both pull to -960x0 at scale 2.
-for live_x in -1205 -1195 -1201 -1199; do
-  monitors_json="[{\"name\":\"eDP-1\",\"x\":0,\"y\":0,\"width\":2880,\"height\":1800,\"scale\":2},{\"name\":\"HDMI-A-1\",\"x\":${live_x},\"y\":0,\"width\":1920,\"height\":1080,\"scale\":1.6}]"
-  set +e
-  pos=$(recompute_monitor_position "$monitors_json" "HDMI-A-1" 2)
-  status=$?
-  set -e
-  (( status == 0 )) || fail "recompute returns success at live_x=$live_x"
-  [[ $pos == "-960x0 adjacency -" ]] || fail "recompute normalizes a near-touching edge at live_x=$live_x" "actual: $pos"
-done
-pass "recompute normalizes edges within the 5px tolerance"
-
-# One step outside the tolerance in either direction is a deliberate layout:
-# the coordinate is preserved verbatim.
-for live_x in -1206 -1194; do
-  monitors_json="[{\"name\":\"eDP-1\",\"x\":0,\"y\":0,\"width\":2880,\"height\":1800,\"scale\":2},{\"name\":\"HDMI-A-1\",\"x\":${live_x},\"y\":0,\"width\":1920,\"height\":1080,\"scale\":1.6}]"
-  set +e
-  pos=$(recompute_monitor_position "$monitors_json" "HDMI-A-1" 2)
-  status=$?
-  set -e
-  (( status == 0 )) || fail "recompute returns success at live_x=$live_x"
-  [[ $pos == "${live_x}x0 unchanged -" ]] || fail "recompute preserves an edge beyond the tolerance at live_x=$live_x" "actual: $pos"
-done
-pass "recompute preserves edges beyond the 5px tolerance"
-
-# A neighbor whose reported scale carries float noise (1.3333334 -> logical
-# width 1440.0000x) still counts as adjacent after logical dims round.
-monitors_json='[{"name":"DP-2","x":0,"y":0,"width":1920,"height":1080,"scale":1.3333334},{"name":"HDMI-A-1","x":1440,"y":0,"width":1920,"height":1080,"scale":1.6}]'
-set +e
-pos=$(recompute_monitor_position "$monitors_json" "HDMI-A-1" 2)
-status=$?
-set -e
-(( status == 0 )) || fail "recompute returns success beside a float-noise neighbor"
-[[ $pos == "1440x0 adjacency -" ]] || fail "recompute sees adjacency through reported-scale float noise" "actual: $pos"
-pass "recompute sees adjacency through reported-scale float noise"
-
-# Sandwiched between two neighbors with unequal shared edges, the larger one
-# wins (240 = 1200 - 960) and the sacrificed side lands in the dropped field.
-monitors_json='[{"name":"DP-1","x":-800,"y":0,"width":800,"height":600,"scale":1},{"name":"HDMI-A-1","x":0,"y":0,"width":1920,"height":1080,"scale":1.6},{"name":"eDP-1","x":1200,"y":0,"width":1920,"height":1080,"scale":1}]'
-set +e
-pos=$(recompute_monitor_position "$monitors_json" "HDMI-A-1" 2)
-status=$?
-set -e
-(( status == 0 )) || fail "recompute returns success for a sandwich"
-[[ $pos == "240x0 adjacency right-of" ]] || fail "recompute anchors a sandwich to the largest shared edge" "actual: $pos"
-pass "recompute anchors a sandwich to the largest shared edge"
-
-# On a tie the target's own top-left edge stays fixed: the right-of candidate
-# (x = 0, the live position) wins and the sacrificed left-of is recorded.
-monitors_json='[{"name":"DP-1","x":-800,"y":0,"width":800,"height":675,"scale":1},{"name":"HDMI-A-1","x":0,"y":0,"width":1920,"height":1080,"scale":1.6},{"name":"eDP-1","x":1200,"y":0,"width":1920,"height":1080,"scale":1}]'
-set +e
-pos=$(recompute_monitor_position "$monitors_json" "HDMI-A-1" 2)
-status=$?
-set -e
-(( status == 0 )) || fail "recompute returns success for a tied sandwich"
-[[ $pos == "0x0 adjacency left-of" ]] || fail "recompute ties a sandwich toward the top-left edge" "actual: $pos"
-pass "recompute ties a sandwich toward the top-left edge"
-
-# Two different neighbors touching the same edge both lose to the larger
-# right-side share, but the sacrificed side is listed once.
-monitors_json='[{"name":"DP-1","x":-800,"y":0,"width":800,"height":400,"scale":1},{"name":"DP-2","x":-500,"y":400,"width":500,"height":275,"scale":1},{"name":"HDMI-A-1","x":0,"y":0,"width":1920,"height":1080,"scale":1.6},{"name":"eDP-1","x":1200,"y":0,"width":1920,"height":1080,"scale":1}]'
-set +e
-pos=$(recompute_monitor_position "$monitors_json" "HDMI-A-1" 2)
-status=$?
-set -e
-(( status == 0 )) || fail "recompute returns success for a doubled-up edge"
-[[ $pos == "240x0 adjacency right-of" ]] || fail "recompute dedupes a sacrificed side shared by two neighbors" "actual: $pos"
-pass "recompute dedupes a sacrificed side shared by two neighbors"
-
-# A recompute whose picked position would overlap a third monitor (DP-1)
-# aborts to the live coordinates: never a worse state than doing nothing.
-monitors_json='[{"name":"eDP-1","x":0,"y":0,"width":2880,"height":1800,"scale":2},{"name":"HDMI-A-1","x":-1200,"y":0,"width":1920,"height":1080,"scale":1.6},{"name":"DP-1","x":-2000,"y":0,"width":790,"height":400,"scale":1},{"name":"DP-2","x":-1100,"y":675,"width":1100,"height":800,"scale":1}]'
-set +e
-pos=$(recompute_monitor_position "$monitors_json" "HDMI-A-1" 1.5)
-status=$?
-set -e
-(( status == 0 )) || fail "recompute aborts in-band, not by status"
-[[ $pos == "-1200x0 abort -" ]] || fail "recompute aborts to live coords on a new overlap" "actual: $pos"
-pass "recompute aborts to live coords on a new overlap"
-
-# A floating monitor whose growth would overlap a non-adjacent neighbor gets
-# the smallest separating move: -1280 (delta 30) beats 1440 (delta 2690).
-monitors_json='[{"name":"eDP-1","x":0,"y":0,"width":2880,"height":1800,"scale":2},{"name":"HDMI-A-1","x":-1250,"y":0,"width":1920,"height":1080,"scale":1.6}]'
-set +e
-pos=$(recompute_monitor_position "$monitors_json" "HDMI-A-1" 1.5)
-status=$?
-set -e
-(( status == 0 )) || fail "recompute returns success for a growth clamp"
-[[ $pos == "-1280x0 clamp -" ]] || fail "recompute clamps growth into a non-adjacent monitor" "actual: $pos"
-pass "recompute clamps growth into a non-adjacent monitor"
-
-# A portrait target (transform = 1) swaps its pixel axes before scaling:
-# 1080/2 = 540 logical width, so the pinned right edge lands at -540x0.
-monitors_json='[{"name":"eDP-1","x":0,"y":0,"width":2880,"height":1800,"scale":2},{"name":"HDMI-A-1","x":-675,"y":0,"width":1920,"height":1080,"scale":1.6,"transform":1}]'
-set +e
-pos=$(recompute_monitor_position "$monitors_json" "HDMI-A-1" 2)
-status=$?
-set -e
-(( status == 0 )) || fail "recompute returns success for a portrait target"
-[[ $pos == "-540x0 adjacency -" ]] || fail "recompute swaps a portrait target's axes" "actual: $pos"
-pass "recompute swaps a portrait target's axes"
-
-# A portrait neighbor's swapped width feeds the adjacency math: 1920 logical
-# wide, so the right-of target keeps x = 1920.
-monitors_json='[{"name":"DP-2","x":0,"y":0,"width":1080,"height":1920,"scale":1,"transform":1},{"name":"HDMI-A-1","x":1920,"y":0,"width":1920,"height":1080,"scale":1.6}]'
-set +e
-pos=$(recompute_monitor_position "$monitors_json" "HDMI-A-1" 2)
-status=$?
-set -e
-(( status == 0 )) || fail "recompute returns success beside a portrait neighbor"
-[[ $pos == "1920x0 adjacency -" ]] || fail "recompute swaps a portrait neighbor's axes" "actual: $pos"
-pass "recompute swaps a portrait neighbor's axes"
-
-# A target absent from the monitor array is unusable input: non-zero status
-# (never an exit -- this file is sourced) and no output line.
-monitors_json='[{"name":"eDP-1","x":0,"y":0,"width":2880,"height":1800,"scale":2}]'
-set +e
-pos=$(recompute_monitor_position "$monitors_json" "DP-9" 2)
-status=$?
-set -e
-(( status != 0 )) || fail "recompute rejects a target absent from the monitor array"
-[[ -z $pos ]] || fail "recompute prints nothing for an absent target" "actual: $pos"
-pass "recompute rejects a target absent from the monitor array"
-
-# --- end-to-end: atomic eval, verify-read, and audit fields ---------------
-
-# Scale and the recomputed position ride in a single eval call: the capture
-# file holds exactly one line carrying both fields.
-write_monitor_config
-rm -f "$eval_out" "$scale_log"
-OMARCHY_TEST_EXTERNAL_MONITOR=1 run_scaling 2.5 HDMI-A-1
-(( $(wc -l <"$eval_out") == 1 )) || fail "monitor scaling applies scale and position in one eval"
-grep -Fx 'hl.monitor({ output = "HDMI-A-1", mode = "1920x1080@144.0", position = "-768x0", scale = 2.5 })' "$eval_out" >/dev/null ||
-  fail "monitor scaling evals scale and recomputed position together"
-pass "monitor scaling applies scale and position in one atomic eval"
-
-# The post-eval verify-read catches an applied scale that diverges from the
-# computed one: the stub serves scale 1.9 after the eval, and the audit line
-# carries note=scale-divergence with pos= and note= appended at line end.
-write_monitor_config
-rm -f "$eval_out" "$scale_log"
-OMARCHY_TEST_MONITORS_JSON='[{"name":"eDP-1","focused":true,"scale":2,"width":2880,"height":1800,"refreshRate":120.0,"x":0,"y":0,"transform":0}]' \
-OMARCHY_TEST_MONITORS_JSON_AFTER_EVAL='[{"name":"eDP-1","focused":true,"scale":1.9,"width":2880,"height":1800,"refreshRate":120.0,"x":0,"y":0,"transform":0}]' \
-  run_scaling 2.5 eDP-1
-grep -F 'note=scale-divergence' "$scale_log" >/dev/null ||
-  fail "monitor scaling audits an applied scale that diverges from the computed one"
-grep -E $'\tpos=0x0\tnote=scale-divergence$' "$scale_log" >/dev/null ||
-  fail "monitor scaling appends pos= and note= after grandparent= at line end"
-pass "monitor scaling audits a diverged applied scale"
-
-# A recompute that would create a new overlap aborts to the live position:
-# the eval replays -1200x0 and the audit log records pos=-1200x0 note=abort.
-write_monitor_config
-rm -f "$eval_out" "$scale_log"
-OMARCHY_TEST_MONITORS_JSON='[{"name":"eDP-1","focused":true,"x":0,"y":0,"width":2880,"height":1800,"scale":2,"refreshRate":120.0},{"name":"HDMI-A-1","focused":false,"x":-1200,"y":0,"width":1920,"height":1080,"scale":1.6,"refreshRate":144.0},{"name":"DP-1","focused":false,"x":-2000,"y":0,"width":790,"height":400,"scale":1,"refreshRate":60.0},{"name":"DP-2","focused":false,"x":-1100,"y":675,"width":1100,"height":800,"scale":1,"refreshRate":60.0}]' \
-  run_scaling 1.5 HDMI-A-1
-grep -F 'position = "-1200x0"' "$eval_out" >/dev/null || fail "monitor scaling aborts to the live position in the eval"
-grep -F 'pos=-1200x0' "$scale_log" >/dev/null || fail "monitor scaling audits the live position on abort"
-grep -F 'note=abort' "$scale_log" >/dev/null || fail "monitor scaling audits an aborted recompute"
-pass "monitor scaling audits a recompute abort"
-
-# A sandwiched monitor records the sacrificed adjacency side in the audit
-# log: keeping the larger left-of edge drops the right-of neighbor.
-write_monitor_config
-rm -f "$eval_out" "$scale_log"
-OMARCHY_TEST_MONITORS_JSON='[{"name":"DP-1","focused":false,"x":-800,"y":0,"width":800,"height":600,"scale":1,"refreshRate":60.0},{"name":"HDMI-A-1","focused":false,"x":0,"y":0,"width":1920,"height":1080,"scale":1.6,"refreshRate":144.0},{"name":"eDP-1","focused":true,"x":1200,"y":0,"width":1920,"height":1080,"scale":1,"refreshRate":120.0}]' \
-  run_scaling 2 HDMI-A-1
-grep -F 'note=adjacency,drop-right-of' "$scale_log" >/dev/null ||
-  fail "monitor scaling audits the sacrificed adjacency side"
-grep -F 'pos=240x0' "$scale_log" >/dev/null || fail "monitor scaling audits the recomputed position"
-pass "monitor scaling audits a sacrificed adjacency side"
-
-# A rotated target keeps its transform in the eval and on the appended rule
-# instead of being silently un-rotated.
-write_monitor_config
-rm -f "$eval_out"
-OMARCHY_TEST_MONITORS_JSON='[{"name":"eDP-1","focused":true,"scale":1,"width":1920,"height":1080,"refreshRate":120.0,"x":0,"y":0,"transform":1,"description":"BOE","make":"BOE","model":"X","serial":"0x1"}]' \
-  run_scaling 2 eDP-1
-grep -F 'transform = 1' "$eval_out" >/dev/null || fail "monitor scaling replays a nonzero transform in the eval"
-grep -Fx 'hl.monitor({ output = "eDP-1", mode = "1920x1080@120.0", position = "0x0", scale = 2, transform = 1 })' "$monitor_lua" >/dev/null ||
-  fail "monitor scaling persists transform on an appended rule"
-pass "monitor scaling replays and persists a nonzero transform"
-
-# A drifted live layout does not win over the configured rule: a boot/hotplug
-# race parked HDMI-A-1 on the wildcard auto placement (1536x0 @ 1.0), while
-# the literal rule says -128x-864 @ 1.25 (above eDP-1, whose y=0 top edge the
-# configured bottom edge touches). The recompute must anchor to the configured
-# rule and keep that adjacency (1080/1.6 = 675 -> -128x-675), not faithfully
-# re-apply the drift beside eDP-1.
-cat >"$monitor_lua" <<'LUA'
-hl.monitor({ output = "eDP-1", mode = "preferred", position = "0x0", scale = 1.25 })
-hl.monitor({ output = "HDMI-A-1", mode = "preferred", position = "-128x-864", scale = 1.25 })
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = "auto" })
+local omarchy_gdk_scale = 2
+hl.env("GDK_SCALE", tostring(omarchy_gdk_scale))
+hl.config({ misc = { vrr = 0 } })
 LUA
-rm -f "$eval_out"
-OMARCHY_TEST_MONITORS_JSON='[{"name":"eDP-1","focused":true,"scale":1.25,"width":1920,"height":1080,"refreshRate":120.0,"x":0,"y":0,"transform":0,"description":"BOE","make":"BOE","model":"X","serial":"0x1"},{"name":"HDMI-A-1","focused":false,"scale":1.0,"width":1920,"height":1080,"refreshRate":144.0,"x":1536,"y":0,"transform":0,"description":"Samsung","make":"Samsung","model":"S22D300","serial":"0x2"}]' \
-  run_scaling 1.6 HDMI-A-1
-grep -F 'position = "-128x-675"' "$eval_out" >/dev/null ||
-  fail "monitor scaling anchors the recompute to the configured position, not the drifted live layout" "eval: $(cat "$eval_out")"
-pass "monitor scaling anchors a drifted live layout to the configured rule"
+cp "$monitor_lua" "$test_tmp/old-monitors.lua"
+run_upgrade
+head -n "$(wc -l <"$template")" "$monitor_lua" | cmp -s - "$template" || fail "monitors upgrade puts the new template on top" "$(<"$monitor_lua")"
+expected='hl.monitor({ output = "DP-1", mode = "5120x2880@60", position = "0x0", scale = 2 })
+
+--[[
+hl.monitor({ output = "HDMI-A-1", mode = "preferred", position = "auto", scale = 1 })
+]]
+if os.getenv("DOCKED") then
+  hl.monitor({ output = "DP-3", mode = "preferred", position = "auto", scale = 1.5 })
+end
+
+hl.config({ misc = { vrr = 0 } })'
+[[ $(kept_lines) == "$expected" ]] || fail "monitors upgrade keeps everything but Omarchy's own lines, as written" "actual:"$'\n'"$(kept_lines)"
+lua_loads "$monitor_lua" || fail "monitors upgrade leaves a config Lua can load"
+(( $(backup_count) == 1 )) && cmp -s "${monitor_lua%/*}"/monitors.lua.bak.* "$test_tmp/old-monitors.lua" ||
+  fail "monitors upgrade keeps the old file as a backup"
+pass "monitors upgrade keeps an older monitors.lua's own lines under the new template"
+
+# A changed default stays as the user wrote it, and so does an unchanged one
+# another line still uses.
+old_monitor_lua <<'LUA'
+-- See https://wiki.hypr.land/Configuring/Basics/Monitors/
+local omarchy_monitor_scale = 1.6
+hl.monitor({ output = "", mode = "preferred", position = "auto", scale = omarchy_monitor_scale })
+local omarchy_gdk_scale = 2
+hl.env("GDK_SCALE", tostring(omarchy_gdk_scale))
+hl.env("QT_SCALE_FACTOR", tostring(omarchy_gdk_scale))
+LUA
+run_upgrade
+expected='local omarchy_monitor_scale = 1.6
+hl.monitor({ output = "", mode = "preferred", position = "auto", scale = omarchy_monitor_scale })
+local omarchy_gdk_scale = 2
+hl.env("GDK_SCALE", tostring(omarchy_gdk_scale))
+hl.env("QT_SCALE_FACTOR", tostring(omarchy_gdk_scale))'
+[[ $(kept_lines) == "$expected" ]] ||
+  fail "monitors upgrade keeps a changed default, and a default still in use" "actual:"$'\n'"$(kept_lines)"
+pass "monitors upgrade keeps changed defaults and ones still in use"
+
+# A file already in the new shape is left alone.
+old_monitor_lua <"$template"
+run_upgrade
+cmp -s "$monitor_lua" "$template" && (( $(backup_count) == 0 )) || fail "monitors upgrade leaves a new monitors.lua alone"
+pass "monitors upgrade leaves a new monitors.lua alone"
