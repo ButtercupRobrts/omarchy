@@ -17,6 +17,7 @@
 # JSON appended, applies immediately, and needs no Apply row. A successful
 # command may print a JSON array of actual selections to update the checkmarks.
 # --selected takes a returned value (label plus any subtext), and can be repeated.
+# Passing "--default-index N" after "--" pre-highlights row N of the menu.
 
 set -euo pipefail
 
@@ -31,6 +32,7 @@ shift
 options=()
 menu_width=""
 menu_maxheight=""
+menu_defaultindex=""
 multiple=0
 on_change="[]"
 change_key=""
@@ -85,6 +87,14 @@ while (( $# > 0 )); do
           fi
           menu_maxheight="$1"
           ;;
+        --default-index)
+          shift
+          if (( $# == 0 )); then
+            echo "omarchy-menu-select: --default-index requires a value" >&2
+            exit 1
+          fi
+          menu_defaultindex="$1"
+          ;;
       esac
       shift
     done
@@ -135,9 +145,9 @@ payload=$(
         selectionFile: $selectionFile,
         doneFile: $doneFile
       }
-      + (if ($width | length) > 0 then { width: ($width | tonumber? // 0 | trunc) } else {} end)
-      + (if ($maxHeight | length) > 0 then { maxHeight: ($maxHeight | tonumber? // 0 | trunc) } else {} end)
-      + (if ($defaultIndex | length) > 0 then { defaultIndex: ($defaultIndex | tonumber? // 0 | trunc) } else {} end)
+      + (if ($width | length) > 0 then { width: (($width | tonumber? // 0) | if isnan or isinfinite then 0 else trunc end) } else {} end)
+      + (if ($maxHeight | length) > 0 then { maxHeight: (($maxHeight | tonumber? // 0) | if isnan or isinfinite then 0 else trunc end) } else {} end)
+      + (if ($defaultIndex | length) > 0 then { defaultIndex: (($defaultIndex | tonumber? // 0) | if isnan or isinfinite then 0 else trunc end) } else {} end)
     ' --args -- "${options[@]}"
 )
 
