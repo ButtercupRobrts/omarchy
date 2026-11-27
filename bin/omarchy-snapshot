@@ -133,4 +133,8 @@ restore)
   echo "$USAGE" >&2
   exit 1
   ;;
+*)
+  echo "Usage: omarchy-snapshot <create|restore>" >&2
+  exit 1
+  ;;
 esac
