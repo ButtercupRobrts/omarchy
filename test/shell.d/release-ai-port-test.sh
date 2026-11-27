@@ -14,7 +14,7 @@ assert(rows['remove.ai'] && !rows['remove.ai'].action, 'selected AI removers hav
 assert(rows['remove.dictation'] && !rows['remove.ai.dictation'], 'Dictation retains its baseline location')
 const selected = {'t3-code': '\ue908', hermes: '\ue90a', openclaw: '\ue90c', perplexity: '\ue90b'}
 for (const [id, glyph] of Object.entries(selected)) {
-  const install = rows[`install.ai.${id}`], remove = rows[`remove.ai.${id}`]
+  const install = rows[`install.ai.desktop.${id}`], remove = rows[`remove.ai.desktop.${id}`]
   assert(install && remove, `${id} has install and remove entries`)
   assert(install.disabled, `${id} install row dims when the app is already installed`)
   assert(remove.when, `${id} removal is gated on the app being present`)
@@ -44,16 +44,17 @@ printf 'hermes:%s\n' "$*" >>"$TEST_CALLS"
 exit 1
 SH
 chmod +x "$test_tmp/bin"/*
-PATH="$test_tmp/bin:$PATH" bash -eE "$ROOT/install/user/mise.sh"
+# Fresh installs declare nothing through mise anymore: the successor to the old
+# shim-building step only prepares ~/Work, so the stubs must stay silent.
+: >"$TEST_CALLS"
+HOME="$test_tmp/home" PATH="$test_tmp/bin:$PATH" bash -eE "$ROOT/install/user/mise-work.sh"
 # The no-pruning setting ships in /etc/mise/conf.d now, not a runtime call:
 # etc/mise/conf.d/omarchy.toml is installed into the user's global mise conf.d
 # path, so new installs keep running mise versions without a user config write.
 grep -qx 'upgrade.auto_prune = false' "$ROOT/etc/mise/conf.d/omarchy.toml" ||
   fail "the packaged mise conf.d retains running versions"
-grep -qx 'mise:reshim --system' "$TEST_CALLS" || fail "mise setup builds the system shims"
-grep -qx 'mise:reshim' "$TEST_CALLS" || fail "mise setup builds the user shims"
-! grep -Eq '^(hermes|stub):' "$TEST_CALLS" || fail "mise setup installs no agent CLIs"
-pass "baseline mise setup ships no-pruning via conf.d and only builds shims"
+! grep -Eq '^(mise|hermes|stub):' "$TEST_CALLS" || fail "baseline setup leaves mise and agent CLIs alone"
+pass "baseline setup ships no-pruning via conf.d and leaves mise alone"
 : >"$TEST_CALLS"
 PATH="$test_tmp/bin:$PATH" bash -euo pipefail "$ROOT/migrations/1787215483.sh" >/dev/null
 grep -qx 'mise:settings set upgrade.auto_prune false' "$TEST_CALLS" || fail "existing users retain running mise versions"

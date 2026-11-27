@@ -237,7 +237,7 @@ done
 chmod +x "$fake_root/bin/"*
 
 YTDLP_ARGV_LOG="$ytdlp_argv" NOTIFY_ARGV_LOG="$notify_argv" YTDLP_FAKE_FILE="$fake_file" \
-  OMARCHY_PATH="$fake_root" OMARCHY_YTDLP_DIR="$fake_dir" \
+  OMARCHY_YTDLP="$fake_root/bin/yt-dlp" OMARCHY_PATH="$fake_root" OMARCHY_YTDLP_DIR="$fake_dir" \
   bash -c '
     source "$1"
     download_url "$2"
@@ -277,7 +277,7 @@ pass "yt-dlp native host toasts the page title, not the sanitised filename"
 : >"$notify_argv"
 : >"$ytdlp_argv"
 YTDLP_ARGV_LOG="$ytdlp_argv" NOTIFY_ARGV_LOG="$notify_argv" YTDLP_FAKE_FILE="$fake_file" \
-  YTDLP_SKIP_TITLE=1 OMARCHY_PATH="$fake_root" OMARCHY_YTDLP_DIR="$fake_dir" \
+  YTDLP_SKIP_TITLE=1 OMARCHY_YTDLP="$fake_root/bin/yt-dlp" OMARCHY_PATH="$fake_root" OMARCHY_YTDLP_DIR="$fake_dir" \
   bash -c '
     source "$1"
     download_url "$2"
@@ -291,7 +291,7 @@ pass "yt-dlp native host falls back to the filename when no title record arrives
 # with a bogus 100%. The OSD shows them as one bar that only moves forward.
 osd_log="$TMPDIR/osd-log"
 YTDLP_ARGV_LOG="$ytdlp_argv" NOTIFY_ARGV_LOG="$notify_argv" YTDLP_FAKE_FILE="$fake_file" \
-  YTDLP_PROGRESS=1 OSD_LOG="$osd_log" OMARCHY_PATH="$fake_root" OMARCHY_YTDLP_DIR="$fake_dir" \
+  YTDLP_PROGRESS=1 OSD_LOG="$osd_log" OMARCHY_YTDLP="$fake_root/bin/yt-dlp" OMARCHY_PATH="$fake_root" OMARCHY_YTDLP_DIR="$fake_dir" \
   bash -c '
     source "$1"
     download_url "$2"
@@ -314,7 +314,7 @@ pass "yt-dlp native host tags each progress report with its status and stream"
 # A download that dies partway must say why instead of only repeating the URL.
 : >"$notify_argv"
 YTDLP_ARGV_LOG="$ytdlp_argv" NOTIFY_ARGV_LOG="$notify_argv" YTDLP_FAIL_DOWNLOAD=1 \
-  OMARCHY_PATH="$fake_root" OMARCHY_YTDLP_DIR="$fake_dir" \
+  OMARCHY_YTDLP="$fake_root/bin/yt-dlp" OMARCHY_PATH="$fake_root" OMARCHY_YTDLP_DIR="$fake_dir" \
   bash -c '
     source "$1"
     download_url "$2"
@@ -327,7 +327,7 @@ pass "yt-dlp native host toasts why a failed download failed"
 # So must a page yt-dlp refuses before any download starts.
 : >"$notify_argv"
 YTDLP_ARGV_LOG="$ytdlp_argv" NOTIFY_ARGV_LOG="$notify_argv" YTDLP_FAIL_SIMULATE=1 \
-  OMARCHY_PATH="$fake_root" OMARCHY_YTDLP_DIR="$fake_dir" \
+  OMARCHY_YTDLP="$fake_root/bin/yt-dlp" OMARCHY_PATH="$fake_root" OMARCHY_YTDLP_DIR="$fake_dir" \
   bash -c '
     source "$1"
     download_url "$2"
