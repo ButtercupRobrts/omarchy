@@ -57,9 +57,10 @@ pass "new installs skip the default browser check"
 # Only Omarchy's own policy files go into root-owned directories.
 if [[ -f $test_tmp/sudo ]]; then
   while read -r line; do
-    [[ $line == "install -m 644 -o root -g root -T $ROOT/default/"*" "*/omarchy.json ||
-      $line == "install -m 644 -o root -g root -T "*" "*/distribution/policies.json ]] ||
-      fail "the migration writes only Omarchy's policy files as root" "$line"
+    case $line in
+      "install -m 644 -o root -g root -T $ROOT/default/"*" "*/omarchy.json |       "install -m 644 -o root -g root -T "*" "*/distribution/policies.json |       "install -m 644 -o root -g root -T "*"omarchy-low-memory.json "* |       "rm -f "*"omarchy-low-memory.json") ;;
+      *) fail "the migration writes only Omarchy's policy files as root" "$line" ;;
+    esac
   done <"$test_tmp/sudo"
 fi
 pass "the migration writes only Omarchy's policy files as root"

@@ -8,6 +8,9 @@ env_file="$ROOT/default/uwsm/default"
 stubs=$(mktemp -d)
 trap 'rm -rf "$stubs"' EXIT
 touch "$stubs/swapfile"
+# The hibernation swapfile check reads a real fstab otherwise; these scenarios
+# are about what swapon reports, so the stub fstab carries no swap entries.
+: >"$stubs/fstab"
 
 cat >"$stubs/swapon" <<'STUB'
 #!/bin/bash
@@ -37,7 +40,7 @@ chmod +x "$stubs/swapon" "$stubs/findmnt" "$stubs/lsblk"
 
 # The value a program started from the session sees, so a lost export shows.
 backend() {
-  env -u SECURE_KEY_CONTAINER_BACKEND PATH="$stubs:$ROOT/bin:$PATH" STUB_SWAPS="$1" "${@:2}" \
+  env -u SECURE_KEY_CONTAINER_BACKEND PATH="$stubs:$ROOT/bin:$PATH" STUB_SWAPS="$1" OMARCHY_FSTAB_PATH="$stubs/fstab" "${@:2}" \
     bash -c 'source "$1"; printenv SECURE_KEY_CONTAINER_BACKEND || echo unset' bash "$env_file"
 }
 
