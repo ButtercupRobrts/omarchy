@@ -62,6 +62,7 @@ function fixture() {
   const host = {}
   const context = vm.createContext({
     console, pluginRegistry: registry, AuthServiceStore: store,
+    Util: { isPlainObject: value => !!value && typeof value === 'object' && !Array.isArray(value) },
     _services: {}, _pendingServices: {}, serviceHost: host, omarchyPath: root,
     Component: { Ready: 1, Loading: 2, PreferSynchronous: 3 },
     Qt: {
