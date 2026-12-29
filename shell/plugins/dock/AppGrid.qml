@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Effects
 import Quickshell
 import Quickshell.Wayland
 import qs.Commons
@@ -373,6 +374,19 @@ Item {
                 // open, so icons do not pop in after the grid has appeared.
                 asynchronous: false
                 smooth: true
+                // A selected app's icon glows in its own silhouette: the
+                // selected border color blooms through the icon's alpha shape.
+                layer.enabled: cell.selected
+                layer.effect: MultiEffect {
+                  shadowEnabled: true
+                  shadowColor: Commons.Color.menu.selectedBorder
+                  shadowBlur: 1.0
+                  blurMax: 18
+                  shadowOpacity: 1.0
+                  shadowHorizontalOffset: 0
+                  shadowVerticalOffset: 0
+                  autoPaddingEnabled: true
+                }
                 mipmap: true
               }
 
