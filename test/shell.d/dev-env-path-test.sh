@@ -4,7 +4,7 @@ set -euo pipefail
 
 source "$(dirname "$0")/base-test.sh"
 
-unset "${!MISE_@}" XDG_DATA_HOME
+unset "${!MISE_@}" XDG_DATA_HOME ROCM_PATH
 
 run_bootstrap() {
   local shell_bin="$1"
@@ -45,9 +45,10 @@ trap 'rm -rf "$tmpdir"' EXIT
 home="$tmpdir/home"
 mkdir -p "$tmpdir/active/bin" "$tmpdir/unrelated/bin"
 
-# Test against a copy so the test controls /etc/omarchy.conf without mutating the host.
+# Test against a copy so the test controls /etc/omarchy.conf and /opt/rocm without mutating
+# or reading the host's, since every AMD install has /opt/rocm/bin.
 bootstrap="$tmpdir/env-bootstrap"
-sed "s#/etc/omarchy.conf#$tmpdir/omarchy.conf#g" "$ROOT/default/bash/env-bootstrap" >"$bootstrap"
+sed "s#/etc/omarchy.conf#$tmpdir/omarchy.conf#g; s#/opt/rocm#$tmpdir/rocm#g" "$ROOT/default/bash/env-bootstrap" >"$bootstrap"
 
 printf 'export OMARCHY_PATH="/usr/share/omarchy"\n' >"$tmpdir/omarchy.conf"
 mapfile -t default_result < <(run_bootstrap bash "$bootstrap" "$home" "$tmpdir/unrelated/bin:/usr/bin")
@@ -56,9 +57,10 @@ default_path=${default_result[1]}
 [[ ${default_result[0]} == /usr/share/omarchy ]] || fail "env-bootstrap resolves default OMARCHY_PATH" "actual: ${default_result[0]}"
 pass "env-bootstrap resolves default OMARCHY_PATH"
 assert_path_present "$default_path" "$tmpdir/unrelated/bin" "env-bootstrap preserves PATH entries in default mode"
-assert_path_present "$default_path" "$home/.local/share/mise/shims" "env-bootstrap appends mise shims"
-assert_path_present "$default_path" "$home/.local/bin" "env-bootstrap appends ~/.local/bin"
-assert_path_first "$default_path" "$home/.local/share/omarchy/agent-accounts/bin" "env-bootstrap puts the account dispatchers ahead of inherited tool binaries"
+[[ :$default_path: == *":$tmpdir/unrelated/bin:$home/.local/share/mise/shims:$home/.local/bin:/usr/bin:"* ]] ||
+  fail "env-bootstrap puts mise shims and ~/.local/bin just ahead of system binaries" "actual PATH: $default_path"
+pass "env-bootstrap puts mise shims and ~/.local/bin just ahead of system binaries, behind what the parent put first"
+assert_path_first "$default_path" "$home/.local/state/omarchy/agent-accounts/bin" "env-bootstrap puts the account dispatchers ahead of inherited tool binaries"
 
 printf 'export OMARCHY_PATH="%s"\n' "$tmpdir/active" >"$tmpdir/omarchy.conf"
 mapfile -t linked_result < <(run_bootstrap bash "$bootstrap" "$home" "$tmpdir/unrelated/bin:/usr/bin")
@@ -66,26 +68,27 @@ linked_path=${linked_result[1]}
 
 [[ ${linked_result[0]} == "$tmpdir/active" ]] || fail "env-bootstrap resolves linked OMARCHY_PATH" "actual: ${linked_result[0]}"
 pass "env-bootstrap resolves linked OMARCHY_PATH"
-assert_path_first "$linked_path" "$home/.local/share/omarchy/agent-accounts/bin" "env-bootstrap keeps account dispatchers first in linked mode"
+assert_path_first "$linked_path" "$home/.local/state/omarchy/agent-accounts/bin" "env-bootstrap keeps account dispatchers first in linked mode"
 assert_path_present "$linked_path" "$tmpdir/active/bin" "env-bootstrap includes the active checkout bin in linked mode"
 assert_path_present "$linked_path" "$tmpdir/unrelated/bin" "env-bootstrap preserves unrelated PATH entries in linked mode"
 
 mapfile -t linked_duplicate_result < <(run_bootstrap bash "$bootstrap" "$home" "$tmpdir/active/bin:/usr/bin:$home/.local/share/mise/shims:$home/.local/bin")
 linked_duplicate_path=${linked_duplicate_result[1]}
-[[ $linked_duplicate_path == "$home/.local/share/omarchy/agent-accounts/bin:$tmpdir/active/bin:/usr/bin:$home/.local/share/mise/shims:$home/.local/bin" ]] || fail "env-bootstrap does not duplicate PATH entries" "actual PATH: $linked_duplicate_path"
+[[ $linked_duplicate_path == "$home/.local/state/omarchy/agent-accounts/bin:$tmpdir/active/bin:$home/.local/share/mise/shims:$home/.local/bin:/usr/bin" ]] || fail "env-bootstrap does not duplicate PATH entries" "actual PATH: $linked_duplicate_path"
 pass "env-bootstrap does not duplicate PATH entries"
 
 # An empty PATH must not produce empty entries (a bare ":" means the cwd)
 mapfile -t empty_path_result < <(run_bootstrap bash "$bootstrap" "$home" "")
 empty_path=${empty_path_result[1]}
-[[ $empty_path == "$home/.local/share/omarchy/agent-accounts/bin:$tmpdir/active/bin:$home/.local/share/mise/shims:$home/.local/bin" ]] || fail "env-bootstrap builds a clean PATH from an empty one" "actual PATH: $empty_path"
+[[ $empty_path == "$home/.local/state/omarchy/agent-accounts/bin:$tmpdir/active/bin:$home/.local/share/mise/shims:$home/.local/bin" ]] || fail "env-bootstrap builds a clean PATH from an empty one" "actual PATH: $empty_path"
 pass "env-bootstrap builds a clean PATH from an empty one"
 
 if command -v zsh >/dev/null 2>&1; then
   mapfile -t zsh_result < <(run_bootstrap zsh "$bootstrap" "$home" "$tmpdir/unrelated/bin:/usr/bin")
   zsh_path=${zsh_result[1]}
-  assert_path_first "$zsh_path" "$home/.local/share/omarchy/agent-accounts/bin" "env-bootstrap works when sourced by zsh"
+  assert_path_first "$zsh_path" "$home/.local/state/omarchy/agent-accounts/bin" "env-bootstrap works when sourced by zsh"
   assert_path_present "$zsh_path" "$tmpdir/unrelated/bin" "env-bootstrap zsh mode preserves unrelated PATH entries"
+  [[ :$zsh_path: == *":$home/.local/share/mise/shims:$home/.local/bin:/usr/bin:"* ]] || fail "env-bootstrap puts mise shims and ~/.local/bin ahead of system binaries under zsh" "actual PATH: $zsh_path"
 fi
 
 mapfile -t repeated_result < <(run_bootstrap bash "$bootstrap" "$home" "$linked_duplicate_path")
@@ -101,11 +104,26 @@ pass "env-bootstrap drops mise's old command wrappers"
 
 # A parent agent or mise activation may have put real tool bins before the
 # dispatcher directory when it was already present. Move the existing entry rather than skip it.
-inherited_path="$tmpdir/managed/bin:$home/.local/share/omarchy/agent-accounts/bin:/usr/bin"
+inherited_path="$tmpdir/managed/bin:$home/.local/state/omarchy/agent-accounts/bin:/usr/bin"
 mapfile -t reordered_result < <(run_bootstrap bash "$bootstrap" "$home" "$inherited_path")
-[[ ${reordered_result[1]} == "$home/.local/share/omarchy/agent-accounts/bin:$tmpdir/active/bin:$tmpdir/managed/bin:/usr/bin:$home/.local/share/mise/shims:$home/.local/bin" ]] ||
+[[ ${reordered_result[1]} == "$home/.local/state/omarchy/agent-accounts/bin:$tmpdir/active/bin:$tmpdir/managed/bin:$home/.local/share/mise/shims:$home/.local/bin:/usr/bin" ]] ||
   fail "bootstrap moves existing dispatchers ahead of inherited managed tool paths without duplication" "${reordered_result[1]}"
 pass "bootstrap moves existing dispatchers ahead of inherited managed tool paths without duplication"
+
+# Once ROCm is installed, its commands' directory is appended, once,
+# with ROCM_PATH set as rocm-core's login-shell profile script sets it.
+mkdir -p "$tmpdir/rocm/bin"
+rocm_expected="$home/.local/state/omarchy/agent-accounts/bin:$tmpdir/active/bin:$home/.local/share/mise/shims:$home/.local/bin:/usr/bin:$tmpdir/rocm/bin"
+mapfile -t rocm_result < <(run_bootstrap bash "$bootstrap" "$home" "/usr/bin")
+[[ ${rocm_result[1]} == "$rocm_expected" ]] || fail "env-bootstrap appends /opt/rocm/bin when ROCm is installed" "actual PATH: ${rocm_result[1]}"
+pass "env-bootstrap appends /opt/rocm/bin when ROCm is installed"
+mapfile -t rocm_duplicate_result < <(run_bootstrap bash "$bootstrap" "$home" "/usr/bin:$tmpdir/rocm/bin")
+[[ ${rocm_duplicate_result[1]} == "$rocm_expected" ]] || fail "env-bootstrap does not duplicate /opt/rocm/bin" "actual PATH: ${rocm_duplicate_result[1]}"
+pass "env-bootstrap does not duplicate /opt/rocm/bin"
+rocm_path=$(HOME="$home" PATH=/usr/bin bash -c '. "$1"; printf "%s" "$ROCM_PATH"' sh "$bootstrap")
+[[ $rocm_path == "$tmpdir/rocm" ]] || fail "env-bootstrap sets ROCM_PATH when ROCm is installed" "actual: $rocm_path"
+pass "env-bootstrap sets ROCM_PATH when ROCm is installed"
+rm -rf "$tmpdir/rocm"
 
 # Interactive shell startup caches static starship/zoxide init output keyed by
 # binary fingerprint (invalidating on both newer and older-timestamp replacements)
@@ -168,17 +186,17 @@ printf 'add_newline = true\n' >"$starship_cfg"
 run_init() {
   HOME="$home" TERM=xterm-256color XDG_CACHE_HOME="$init_cache" OMARCHY_PATH="$ROOT" \
     STARSHIP_CONFIG="$starship_cfg" OMARCHY_TEST_MISE_TOOL_BIN="$tmpdir/mise-tool/bin" \
-    OMARCHY_TEST_INIT_CALLS="$init_calls" PATH="$home/.local/share/omarchy/agent-accounts/bin:$init_bin:/usr/bin" \
+    OMARCHY_TEST_INIT_CALLS="$init_calls" PATH="$home/.local/state/omarchy/agent-accounts/bin:$init_bin:/usr/bin" \
     bash --norc -ic 'source "$OMARCHY_PATH/default/bash/init"; printf "%s:%s:%s:%s\n" "${OMARCHY_TEST_STARSHIP:-}" "${OMARCHY_TEST_ZOXIDE:-}" "$PS2" "${PATH%%:*}"' 2>/dev/null
 }
 
 mkdir -p "$home"
 cd "$home"
 
-[[ $(run_init) == "v1:v1:.. :$home/.local/share/omarchy/agent-accounts/bin" ]] ||
+[[ $(run_init) == "v1:v1:.. :$home/.local/state/omarchy/agent-accounts/bin" ]] ||
   fail "first interactive shell populates starship and zoxide init caches and preserves agent-accounts precedence" "$(run_init)"
 : >"$init_calls"
-[[ $(run_init) == "v1:v1:.. :$home/.local/share/omarchy/agent-accounts/bin" ]] ||
+[[ $(run_init) == "v1:v1:.. :$home/.local/state/omarchy/agent-accounts/bin" ]] ||
   fail "subsequent interactive shell loads cached init scripts with baked PS2 and agent-accounts first on PATH"
 ! grep -q '^starship ' "$init_calls" || fail "cached starship init avoids re-executing starship (including time and continuation)" "$(<"$init_calls")"
 ! grep -q '^zoxide ' "$init_calls" || fail "cached zoxide init avoids re-executing zoxide" "$(<"$init_calls")"
@@ -187,7 +205,7 @@ cd "$home"
 : >"$init_calls"
 time_check=$(HOME="$home" TERM=xterm-256color XDG_CACHE_HOME="$init_cache" OMARCHY_PATH="$ROOT" \
   STARSHIP_CONFIG="$starship_cfg" OMARCHY_TEST_MISE_TOOL_BIN="$tmpdir/mise-tool/bin" \
-  OMARCHY_TEST_INIT_CALLS="$init_calls" PATH="$home/.local/share/omarchy/agent-accounts/bin:$init_bin:/usr/bin" \
+  OMARCHY_TEST_INIT_CALLS="$init_calls" PATH="$home/.local/state/omarchy/agent-accounts/bin:$init_bin:/usr/bin" \
   bash --norc -ic 'source "$OMARCHY_PATH/default/bash/init"; : "${PS0@P}"; ps0_t="$STARSHIP_START_TIME"; starship_preexec; starship_precmd; printf "%s:%s:%s\n" "$ps0_t" "$STARSHIP_START_TIME" "$STARSHIP_END_TIME"' 2>/dev/null)
 [[ $time_check =~ ^[0-9]{13}:[0-9]{13}:[0-9]{13}$ ]] || fail "rewritten starship time produces 13-digit epoch milliseconds" "$time_check"
 ! grep -q '^starship time' "$init_calls" || fail "starship preexec/precmd do not fork starship time" "$(<"$init_calls")"
@@ -196,30 +214,30 @@ time_check=$(HOME="$home" TERM=xterm-256color XDG_CACHE_HOME="$init_cache" OMARC
 printf 'continuation_prompt = ">> "\n' >"$starship_cfg"
 touch -d '@1795600000.100' "$starship_cfg"
 out_after_cfg=$(OMARCHY_TEST_PS2=">> " run_init)
-[[ $out_after_cfg == "v1:v1:>> :$home/.local/share/omarchy/agent-accounts/bin" ]] ||
+[[ $out_after_cfg == "v1:v1:>> :$home/.local/state/omarchy/agent-accounts/bin" ]] ||
   fail "editing STARSHIP_CONFIG invalidates cached starship PS2" "$out_after_cfg"
 
 printf 'continuation_prompt = "!! "\n' >"$starship_cfg"
 touch -d '@1795600000.900' "$starship_cfg"
 out_same_sec=$(OMARCHY_TEST_PS2="!! " run_init)
-[[ $out_same_sec == "v1:v1:!! :$home/.local/share/omarchy/agent-accounts/bin" ]] ||
+[[ $out_same_sec == "v1:v1:!! :$home/.local/state/omarchy/agent-accounts/bin" ]] ||
   fail "same-size edit to STARSHIP_CONFIG within the same second invalidates cached PS2" "$out_same_sec"
 
 # Project STARSHIP_CONFIG set during mise activation invalidates cached PS2
 starship_proj_cfg="$tmpdir/starship-project.toml"
 printf 'continuation_prompt = "## "\n' >"$starship_proj_cfg"
 out_mise_cfg=$(OMARCHY_TEST_MISE_STARSHIP_CONFIG="$starship_proj_cfg" OMARCHY_TEST_PS2="## " run_init)
-[[ $out_mise_cfg == "v1:v1:## :$home/.local/share/omarchy/agent-accounts/bin" ]] ||
+[[ $out_mise_cfg == "v1:v1:## :$home/.local/state/omarchy/agent-accounts/bin" ]] ||
   fail "STARSHIP_CONFIG exported by mise activation invalidates cached starship PS2" "$out_mise_cfg"
 
 # Static continuation_prompt containing the letter 'r' still bakes PS2 into cache
 printf 'continuation_prompt = "more> "\n' >"$starship_cfg"
 : >"$init_calls"
 out_more=$(OMARCHY_TEST_PS2="more> " run_init)
-[[ $out_more == "v1:v1:more> :$home/.local/share/omarchy/agent-accounts/bin" ]] ||
+[[ $out_more == "v1:v1:more> :$home/.local/state/omarchy/agent-accounts/bin" ]] ||
   fail "static continuation_prompt containing 'r' bakes PS2" "$out_more"
 : >"$init_calls"
-[[ $(run_init) == "v1:v1:more> :$home/.local/share/omarchy/agent-accounts/bin" ]] &&
+[[ $(run_init) == "v1:v1:more> :$home/.local/state/omarchy/agent-accounts/bin" ]] &&
   ! grep -q '^starship ' "$init_calls" ||
   fail "cached static continuation_prompt containing 'r' avoids re-running starship" "$(<"$init_calls")"
 
@@ -230,12 +248,12 @@ for dyn_line in 'continuation_prompt = "$directory> "' '"continuation_prompt" = 
   out_dyn_a=$(STARSHIP_CONFIG="$starship_dyn_cfg" OMARCHY_TEST_PS2="dirA> " \
     HOME="$home" TERM=xterm-256color XDG_CACHE_HOME="$init_cache" OMARCHY_PATH="$ROOT" \
     OMARCHY_TEST_MISE_TOOL_BIN="$tmpdir/mise-tool/bin" OMARCHY_TEST_INIT_CALLS="$init_calls" \
-    PATH="$home/.local/share/omarchy/agent-accounts/bin:$init_bin:/usr/bin" \
+    PATH="$home/.local/state/omarchy/agent-accounts/bin:$init_bin:/usr/bin" \
     bash --norc -ic 'source "$OMARCHY_PATH/default/bash/init"; printf "%s" "$PS2"' 2>/dev/null)
   out_dyn_b=$(STARSHIP_CONFIG="$starship_dyn_cfg" OMARCHY_TEST_PS2="dirB> " \
     HOME="$home" TERM=xterm-256color XDG_CACHE_HOME="$init_cache" OMARCHY_PATH="$ROOT" \
     OMARCHY_TEST_MISE_TOOL_BIN="$tmpdir/mise-tool/bin" OMARCHY_TEST_INIT_CALLS="$init_calls" \
-    PATH="$home/.local/share/omarchy/agent-accounts/bin:$init_bin:/usr/bin" \
+    PATH="$home/.local/state/omarchy/agent-accounts/bin:$init_bin:/usr/bin" \
     bash --norc -ic 'source "$OMARCHY_PATH/default/bash/init"; printf "%s" "$PS2"' 2>/dev/null)
   [[ $out_dyn_a == "dirA> " && $out_dyn_b == "dirB> " ]] ||
     fail "dynamic continuation_prompt ($dyn_line) is evaluated live per shell" "$out_dyn_a | $out_dyn_b"
@@ -244,7 +262,7 @@ done
 # Non-interactive shell with set -e completes init cleanly
 errexit_out=$(HOME="$home" XDG_CACHE_HOME="$init_cache" OMARCHY_PATH="$ROOT" \
   OMARCHY_TEST_MISE_TOOL_BIN="$tmpdir/mise-tool/bin" OMARCHY_TEST_INIT_CALLS="$init_calls" \
-  PATH="$home/.local/share/omarchy/agent-accounts/bin:$init_bin:/usr/bin" \
+  PATH="$home/.local/state/omarchy/agent-accounts/bin:$init_bin:/usr/bin" \
   bash -ec 'source "$OMARCHY_PATH/default/bash/init"; echo reached' 2>/dev/null)
 [[ $errexit_out == "reached" ]] || fail "init succeeds under set -e in non-interactive shells" "$errexit_out"
 
@@ -267,3 +285,11 @@ if [[ -f /usr/share/bash-completion/bash_completion ]]; then
   ' 2>/dev/null || fail "bash_completion lazy-loads on first completion request"
   pass "bash_completion lazy-loads on first completion request"
 fi
+
+title_out=$(HOME="$home" TERM=xterm-256color XDG_CACHE_HOME="$init_cache" OMARCHY_PATH="$ROOT" \
+  STARSHIP_CONFIG="$starship_cfg" OMARCHY_TEST_MISE_TOOL_BIN="$tmpdir/mise-tool/bin" \
+  OMARCHY_TEST_INIT_CALLS="$init_calls" PATH="$home/.local/state/omarchy/agent-accounts/bin:$init_bin:/usr/bin" \
+  bash --norc -ic 'source "$OMARCHY_PATH/default/bash/init"; history -s "/usr/bin/agy --continue"; printf "%s" "${PS0@P}"' 2>/dev/null)
+[[ $title_out == $'\033]2;agy\007' ]] ||
+  fail "interactive bash PS0 emits OSC 2 title for the running program" "$title_out"
+pass "interactive bash sets OSC 2 terminal title via PS0"

@@ -292,6 +292,22 @@ const downEv = { key: 1, text: '', accepted: false }
 keyCtx.press(downEv)
 assert(downEv.accepted && keyCtx.moves[0] === 1, 'mullvad search still navigates regions with Down arrow')
 
+// Verify clicking a peer row moves the cursor and opens the copy menu, and
+// the shared copy popup is modal so outside clicks dismiss without reopening it.
+const peerClickBody = panelQml.match(/component PeerRow:[\s\S]*?MouseArea \{[\s\S]*?onClicked: \{([\s\S]*?)\n      \}/)[1]
+const peerCtx = {
+  cursor: null,
+  opened: 0,
+  root: { setPeerCursor(i) { peerCtx.cursor = i } },
+  peerRow: { rowIndex: 2, openCopyMenu() { peerCtx.opened += 1 } }
+}
+vm.runInNewContext(`function click() {${peerClickBody}}`, peerCtx)
+peerCtx.click()
+assertEqual(peerCtx.cursor, 2, 'clicking a peer row moves the peer cursor to that row')
+assertEqual(peerCtx.opened, 1, 'clicking a peer row opens the copy menu')
+const copyPopupBlock = panelQml.match(/id: sharedCopyPopup[\s\S]*?closePolicy:/)[0]
+assert(/\bmodal:\s*true\b/.test(copyPopupBlock), 'sharedCopyPopup is modal so outside clicks do not pass through to peer rows')
+
 // Verify closed background polls skip Mullvad exit-node and account list subprocesses,
 // and authorizeTailscaleOperator rejects malformed usernames.
 const serviceQml = fs.readFileSync(path.join(root, 'shell/plugins/panels/tailscale/Service.qml'), 'utf8')
@@ -339,3 +355,25 @@ const goodUserCtx = makeServiceCtx({ userName: 'alice_1' })
 goodUserCtx.authorizeTailscaleOperator()
 assertDeepEqual(goodUserCtx.operatorProcess.command, ['pkexec', 'tailscale', 'set', '--operator=alice_1'], 'tailscale operator auth accepts valid username')
 JS
+
+send_dir=$(mktemp -d)
+cleanup_send_dir() { rm -rf "$send_dir"; }
+trap cleanup_send_dir EXIT
+
+mkdir -p "$send_dir/bin"
+echo "#!/bin/bash" >"$send_dir/bin/omarchy-notification-send"
+
+cat >"$send_dir/bin/omarchy-file-select" <<SH
+#!/bin/bash
+: >"$send_dir/chooser.called"
+SH
+
+chmod +x "$send_dir/bin/omarchy-notification-send" "$send_dir/bin/omarchy-file-select"
+
+send_status=0
+OMARCHY_PATH="$ROOT" HOME="$send_dir" PATH="$send_dir/bin:$ROOT/bin" \
+  "$ROOT/bin/omarchy-tailscale-send" dhh-fd.tailnet.ts.net || send_status=$?
+
+(( send_status == 1 )) || fail "tailscale send exits 1 when tailscale CLI is missing" "exit=$send_status"
+[[ ! -e $send_dir/chooser.called ]] || fail "tailscale send skips the file chooser when tailscale CLI is missing"
+pass "tailscale send refuses cleanly when the tailscale CLI is missing"
